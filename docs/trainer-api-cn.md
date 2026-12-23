@@ -31,7 +31,7 @@ Trainer 模块无需导入 verl。现有 recipe 仍使用原有训练入口。
 ### 2. 输入
 
 - **`batch`** 使用 Laminar 自定义的 `NeoTensorDict`。它继承 `NeoProto`，按字段名保存指向 Storage 的引用。调用 `to_local()` 或 `materialize()` 时才读取实际数据。`NeoTensorDict` 本身不限定训练字段。
-- **`loss_fn`** 使用预定义名称。重算目标 token 的 log probs 时调用 `forward(batch, "cross_entropy")`，策略训练支持 `"ppo"` 和 `"gspo"`。各损失函数按需读取字段，额外参数通过 `**kwargs` 传入。
+- **`loss_fn`** 使用预定义名称。重算目标 token 的 log probs 时调用 `forward(batch, "cross_entropy")`。优化策略网络时，支持使用 `"ppo"` 和 `"gspo"`。各损失函数按需读取字段，额外参数通过 `**kwargs` 传入。
 - **`optim_params`** 覆盖本次更新的优化器参数。Megatron 后端目前只支持覆盖学习率。传入 `optim_params={"lr": lr}` 可指定本次学习率，未指定时使用 Trainer 初始化时的默认值。Trainer 管理 Optimizer，调用方管理 LR Scheduler。
 
 ### 3. 异步调用与返回值

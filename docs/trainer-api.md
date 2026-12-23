@@ -31,7 +31,7 @@ Suppose you start with no accumulated gradients and call `forward_backward(A, "p
 ### 1.2 Inputs
 
 - **`batch`** is a `NeoTensorDict`, a Laminar subclass of `NeoProto`. It maps field names to references in storage and reads the tensors only when you call `to_local()` or `materialize()`. A `NeoTensorDict` does not require any specific training fields.
-- **`loss_fn`** names a predefined loss. Call `forward(batch, "cross_entropy")` to recompute target-token log probabilities. Policy training supports `"ppo"` and `"gspo"`. Each loss reads the fields it needs and accepts extra options through `**kwargs`.
+- **`loss_fn`** names a predefined loss. Call `forward(batch, "cross_entropy")` to recompute target-token log probabilities. `"ppo"` and `"gspo"` are supported when optimizing the policy network. Each loss reads the fields it needs and accepts extra options through `**kwargs`.
 - **`optim_params`** overrides optimizer settings for a single update. With Megatron, the only supported override is the learning rate. Pass `optim_params={"lr": lr}` to set it for this update. Otherwise, the trainer uses the learning rate set at initialization. The trainer manages the optimizer. The caller manages the learning rate scheduler.
 
 ### 1.3 Asynchronous calls and results
