@@ -2,9 +2,11 @@
 
 English | [简体中文](trainer-api-cn.md)
 
-Laminar provides a standalone Megatron Trainer Service. The trainer modules run without importing verl. Existing recipes still use their original training entry points. Support for veOmni and Tinker is planned.
+Laminar provides a standalone Trainer Service. The Megatron backend is implemented, and the veOmni backend is planned.
 
-For setup instructions and a sample client, see [Run the Megatron Trainer on one GPU](#run).
+The trainer modules run without importing verl. Existing recipes still use their original training entry points.
+
+For setup instructions and a sample client, see [Run the Trainer Service with Megatron on one GPU](#run).
 
 ## 1. Public API
 
@@ -59,7 +61,7 @@ For the planned Tinker integration, the caller will handle input and output conv
 
 ### 2.1 Processes and communication
 
-**The Trainer Service consists of a dedicated HTTP server process and a group of Megatron workers.** The client runs in the calling Laminar process. Launch the workers with `torchrun` or another distributed launcher, as you would for Megatron pretraining.
+**The Trainer Service consists of a dedicated HTTP server process and a group of workers.** The client runs in the calling Laminar process. This section uses the Megatron backend as an example. Launch its workers with `torchrun` or another distributed launcher, as you would for Megatron pretraining.
 
 ```mermaid
 flowchart LR
@@ -130,7 +132,7 @@ To resume, pass that directory to `--resume-from` and use the original HF config
 
 <a id="run"></a>
 
-## 3. Run the Megatron Trainer on one GPU
+## 3. Run the Trainer Service with Megatron on one GPU
 
 ### 3.1 Launch the service and client
 

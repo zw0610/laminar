@@ -1,6 +1,10 @@
 # Laminar Trainer 设计
 
-当前实现提供独立的 Megatron Trainer Service。新增模块无需导入 verl，现有 recipe 仍走原有训练入口。veOmni 和 Tinker 的接入属于后续工作。[第三部分](#run) 给出单卡运行示例。
+Laminar 提供独立的 Trainer Service。Megatron 后端已实现，veOmni 后端计划后续接入。
+
+Trainer 模块无需导入 verl。现有 recipe 仍使用原有训练入口。
+
+[第三部分](#run) 介绍如何使用 Megatron 后端在单卡上启动 Trainer Service，并给出客户端示例。
 
 ## 一、公共 API
 
@@ -49,13 +53,13 @@ result = await trainer.forward(batch, loss_fn="cross_entropy")
 batch["old_log_probs"] = result.loss_fn_outputs["logprobs"]
 ```
 
-选择 Tinker 时，在调用处分支处理输入和输出。将 `batch.to_local()` 的结果转换成 [`list[Datum]`](https://tinker-docs.thinkingmachines.ai/tinker/losses/)，再将 [Tinker 按样本返回的 `list[dict[str, TensorData]]`](https://tinker-docs.thinkingmachines.ai/tinker/api-reference/types/forwardbackwardoutput/) 转换成按字段组织的 `NeoTensorDict`。满足公共接口的 Tinker 原生对象可直接使用。
+后续接入 Tinker 时，在调用处分支处理输入和输出。将 `batch.to_local()` 的结果转换成 [`list[Datum]`](https://tinker-docs.thinkingmachines.ai/tinker/losses/)，再将 [Tinker 按样本返回的 `list[dict[str, TensorData]]`](https://tinker-docs.thinkingmachines.ai/tinker/api-reference/types/forwardbackwardoutput/) 转换成按字段组织的 `NeoTensorDict`。满足公共接口的 Tinker 原生对象可直接使用。
 
 ## 二、Trainer Service
 
 ### 1. 进程与通信
 
-**Trainer Service 由一个独立的 HTTP Server 进程和一组 Megatron Worker 组成。** Client 在 Laminar 调用方运行。Worker 与 Megatron pretrain 一样，通过 `torchrun` 等分布式启动器启动。
+**Trainer Service 由一个独立的 HTTP Server 进程和一组 Worker 组成。** Client 在 Laminar 调用方运行。本节以 Megatron 后端为例。与 Megatron 预训练一样，Worker 通过 `torchrun` 等分布式启动器启动。
 
 ```mermaid
 flowchart LR
@@ -125,7 +129,7 @@ Worker 初始化时建立一个覆盖全部 rank 的 **Gloo 进程组**。Global
 调用方按同一 `global_step` 保存和恢复 LR Scheduler 及数据读取进度。Trainer 的优化器更新次数和 recipe 的 `global_step` 分别记录。
 
 <a id="run"></a>
-## 三、运行 Megatron Trainer
+## 三、使用 Megatron 后端在单卡上运行 Trainer Service
 
 ### 1. 启动
 

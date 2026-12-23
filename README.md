@@ -117,7 +117,7 @@ uv sync --locked --extra megatron --extra vllm --extra ucx --extra swe
 
 Once the environment is ready, see [Recipes](#recipes) to launch training and evaluation experiments.
 
-To run the standalone Megatron Trainer Service, see the Trainer API and single-GPU example in [English](docs/trainer-api.md) or [简体中文](docs/trainer-api-cn.md).
+To run the standalone Trainer Service with the Megatron backend, see the Trainer API and single-GPU example in [English](docs/trainer-api.md) or [简体中文](docs/trainer-api-cn.md).
 
 ## Recipes
 
