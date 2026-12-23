@@ -117,6 +117,8 @@ uv sync --locked --extra megatron --extra vllm --extra ucx --extra swe
 
 Once the environment is ready, see [Recipes](#recipes) to launch training and evaluation experiments.
 
+To run the standalone Megatron Trainer Service, see the [Trainer API and single-GPU example](docs/trainer-api.md).
+
 ## Recipes
 
 - **[SWE](recipes/swe/README.md)**: `Qwen3-Coder-30B-A3B-Instruct` on SWE-rebench and SWE-bench Verified (46.6% → **52.2%** on 64×H800).
