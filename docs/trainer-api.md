@@ -137,10 +137,11 @@ Worker 初始化时建立一个覆盖全部 rank 的 **Gloo 进程组**。Global
 python -m laminar.trainer.server --port 8080
 ```
 
-第二个终端将 `MODEL_PATH` 设为 Megatron-Bridge 支持的 Hugging Face 文本模型目录，再启动 Worker。
+第二个终端将 `MODEL_PATH` 设为 Megatron-Bridge 支持的 Hugging Face 文本模型目录，再启动 Worker。省略 `--backend` 时默认使用 `megatron`。
 
 ```bash
 torchrun --standalone --nproc-per-node=1 -m laminar.trainer.worker \
+  --backend megatron \
   --url http://127.0.0.1:8080 --model-path "$MODEL_PATH" \
   --storage-dir /tmp/laminar/tensors --checkpoint-dir /tmp/laminar/checkpoints \
   --micro-batch-size 1 --lr 1e-6
@@ -198,3 +199,14 @@ torchrun --standalone --nproc-per-node=1 -m pytest -q tests/test_trainer_megatro
 ```
 
 CPU 测试包含真实 HTTP 通信和两个 Gloo 进程，使用小型 PyTorch 模型验证请求处理。GPU 测试自动创建小型 Llama，比较 HF 与 Megatron 的 log probs，并检查梯度累加和断点恢复。将 `--nproc-per-node` 改为 2 可检查双卡 DP 更新后模型是否一致。
+
+## 四、接入新的训练后端
+
+公共 API、HTTP 通信、Worker 请求循环、数据读取、token 对齐和 loss 计算在 `src/laminar/trainer/`。Megatron 的训练引擎在 `backends/megatron/engine.py`，模型加载、优化器初始化和 checkpoint 在 `backends/megatron/setup.py`。
+
+Worker 按 `--backend` 指定的包名加载后端。接入 veOmni 时，在 `backends/veomni/__init__.py` 提供两个函数即可，无需在公共代码里注册。
+
+- `add_arguments(parser)` 定义后端的启动参数。Worker 统一处理 `--backend`、`--url`、`--storage-dir` 和 `--micro-batch-size`。
+- `build_engine(**kwargs)` 接收后端自己的参数，初始化默认分布式进程组，返回符合 `worker.Engine` 接口的引擎。
+
+实现后可用 `python -m laminar.trainer.worker --backend veomni --help` 查看该后端的参数。调用方的 Trainer API 保持不变。

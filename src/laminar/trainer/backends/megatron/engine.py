@@ -14,9 +14,9 @@ import torch
 import torch.distributed as dist
 from tensordict import TensorDict
 
-from .losses import compute_loss
-from .megatron_setup import MegatronState
-from .tokens import prepare_tokens
+from ...losses import compute_loss
+from ...tokens import prepare_tokens
+from .setup import MegatronState
 
 
 def _cp_slice(tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:

@@ -10,8 +10,8 @@ import torch
 import torch.nn.functional as F
 from tensordict import TensorDict
 
-from laminar.trainer.megatron import MegatronEngine
-from laminar.trainer.megatron_setup import MegatronConfig, MegatronState
+from laminar.trainer.backends.megatron.engine import MegatronEngine
+from laminar.trainer.backends.megatron.setup import MegatronConfig, MegatronState
 
 
 class _Bigram(torch.nn.Module):

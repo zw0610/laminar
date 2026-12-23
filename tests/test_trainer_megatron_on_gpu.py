@@ -22,8 +22,8 @@ def test_hf_logprobs_gradient_accumulation_and_resume(tmp_path):
     from megatron.core import parallel_state
     from transformers import LlamaConfig, LlamaForCausalLM
 
-    from laminar.trainer.megatron import MegatronEngine
-    from laminar.trainer.megatron_setup import MegatronConfig, build_megatron
+    from laminar.trainer.backends.megatron.engine import MegatronEngine
+    from laminar.trainer.backends.megatron.setup import MegatronConfig, build_megatron
 
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")

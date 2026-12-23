@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from laminar.trainer import megatron_setup as setup
+from laminar.trainer.backends.megatron import setup
 
 
 @pytest.mark.parametrize("options", [{"tp": 0}, {"cp": -1}, {"lr": float("nan")}, {"weight_decay": -0.1}])

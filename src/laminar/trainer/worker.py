@@ -12,6 +12,8 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
+from importlib import import_module
+from pkgutil import iter_modules
 from typing import Protocol
 
 import httpx
@@ -20,6 +22,7 @@ import torch.distributed as dist
 from tensordict import TensorDict
 from torch.utils.data import DataLoader, IterableDataset
 
+from . import backends
 from .client import http_client
 from .storage import FileStorage, NeoTensorDict
 
@@ -240,28 +243,26 @@ def run_worker(url: str, session: WorkerSession, group):
             http.close()
 
 
-def main():
-    from .megatron import MegatronEngine
-    from .megatron_setup import MegatronConfig, build_megatron
+def main(argv: list[str] | None = None):
+    # Only import the selected backend, even when listing available choices in --help.
+    names = sorted(m.name for m in iter_modules(backends.__path__) if m.ispkg and not m.name.startswith("_"))
+    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selector.add_argument("--backend", choices=names, default="megatron", help="Trainer backend (default: %(default)s)")
+    selected, _ = selector.parse_known_args(argv)
+    backend = import_module(f".{selected.backend}", backends.__name__)
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, parents=[selector], allow_abbrev=False)
     parser.add_argument("--url", required=True)
     parser.add_argument("--storage-dir", required=True)
-    parser.add_argument("--model-path", required=True)
-    parser.add_argument("--checkpoint-dir", required=True)
-    parser.add_argument("--resume-from")
     parser.add_argument("--micro-batch-size", type=int, default=1)
-    for name in ("tp", "pp", "cp", "ep"):
-        parser.add_argument(f"--{name}", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=1e-6)
-    parser.add_argument("--weight-decay", type=float, default=0.01)
-    parser.add_argument("--seed", type=int, default=1234)
-    args = vars(parser.parse_args())
+    backend.add_arguments(parser)
+    args = vars(parser.parse_args(argv))
+    args.pop("backend")
     url = args.pop("url")
     storage = FileStorage(args.pop("storage_dir"))
     micro_batch_size = args.pop("micro_batch_size")
     try:
-        engine = MegatronEngine(build_megatron(MegatronConfig(**args)))
+        engine = backend.build_engine(**args)
         control_group = dist.new_group(backend="gloo", timeout=timedelta(minutes=30))
         run_worker(url, WorkerSession(engine, storage, micro_batch_size), control_group)
     finally:
