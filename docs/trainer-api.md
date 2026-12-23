@@ -23,7 +23,7 @@ Each method submits a request and immediately returns a `TrainerFuture[T]`. The 
 | `save_checkpoint(global_step)` | Save the trainer state and label the checkpoint with the caller's `global_step`. | `SaveWeightsResponse` |
 | `get_session_state(session_id)` | Return the current session's gradient accumulation state. | `SessionState` |
 
-Suppose you start with no accumulated gradients and call `forward_backward(A, "ppo")`. The next call determines which samples contribute to the update.
+Suppose you start with no accumulated gradients and call `forward_backward(A, "ppo")`.
 
 - Call `forward_backward(B, "ppo")` followed by `optim_step()` to use gradients from both A and B.
 - Call `train_step(B, "ppo")` to discard the gradients from A and update using only B.
