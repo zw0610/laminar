@@ -1,4 +1,6 @@
-# Laminar Trainer 设计
+# Laminar Trainer API 与服务设计
+
+[English](trainer-api.md) | 简体中文
 
 Laminar 提供独立的 Trainer Service。Megatron 后端已实现，veOmni 后端计划后续接入。
 
@@ -30,7 +32,7 @@ Trainer 模块无需导入 verl。现有 recipe 仍使用原有训练入口。
 
 - **`batch`** 使用 Laminar 自定义的 `NeoTensorDict`。它继承 `NeoProto`，按字段名保存指向 Storage 的引用。调用 `to_local()` 或 `materialize()` 时才读取实际数据。`NeoTensorDict` 本身不限定训练字段。
 - **`loss_fn`** 使用预定义名称。重算目标 token 的 log probs 时调用 `forward(batch, "cross_entropy")`，策略训练支持 `"ppo"` 和 `"gspo"`。各损失函数按需读取字段，额外参数通过 `**kwargs` 传入。
-- **`optim_params`** 覆盖本次更新的优化器参数。例如 `optim_params={"lr": lr}` 指定本次学习率，未指定时使用 Trainer 初始化时的默认值。Trainer 管理 Optimizer，调用方管理 LR Scheduler。
+- **`optim_params`** 覆盖本次更新的优化器参数。Megatron 后端目前只支持覆盖学习率。传入 `optim_params={"lr": lr}` 可指定本次学习率，未指定时使用 Trainer 初始化时的默认值。Trainer 管理 Optimizer，调用方管理 LR Scheduler。
 
 ### 3. 异步调用与返回值
 
@@ -86,16 +88,16 @@ HTTP Server 在自己的进程内维护一个 FIFO `asyncio.Queue`。**只有 Gl
 
 Worker 初始化时建立一个覆盖全部 rank 的 **Gloo 进程组**。Global Rank 0 使用 [`torch.distributed.broadcast_object_list`](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/distributed/distributed_c10d.py#L3925-L3966) 广播指令、参数和完整的 `NeoTensorDict` 元数据（含 Storage 引用）。对象序列化、广播和反序列化均在主机内存中完成。模型训练通信继续使用 **NCCL**，输入和输出张量通过 **Storage** 读写。
 
-对象广播是阻塞调用。Server 等待入队的时限应短于 HTTP 请求和 Gloo 进程组的超时时间。到期仍无指令时，Server 返回空闲信号，Global Rank 0 将其广播给所有 rank，随后发起下一次长轮询。空闲信号不触发训练，也不改变 session 状态。HTTP 通信失败按错误处理。
+对象广播是阻塞调用。Server 的长轮询超时时间应短于 HTTP 请求和 Gloo 进程组的超时时间。到期仍无指令时，Server 返回空闲信号，Global Rank 0 将其广播给所有 rank，随后发起下一次长轮询。空闲信号不触发训练，也不改变 session 状态。HTTP 通信失败按错误处理。
 
 ### 2. 请求执行与数据读取
 
 每个 Trainer 只有一个 session，生命周期与 Trainer 一致。请求按 Client 提交顺序执行（FIFO）。某个请求执行失败时，中止后续排队请求，失败和被中止的请求均通过各自的 Future 返回错误。
 
-每个 Worker 都运行自己的训练循环。外部 DataLoader 使用自定义 `IterableDataset`，每次提供一条请求。Megatron 内部的 data iterator 每次提供一个 micro-batch。
+每个 Worker 都运行自己的训练循环。外部 `DataLoader` 使用自定义 `IterableDataset`，每次提供一条请求。Megatron 内部的 data iterator 每次提供一个 micro-batch。
 
 1. **入队。** Client 在后台按提交顺序向 HTTP Server 发送请求。上一条请求确认入队后即可发送下一条，无需等待训练完成。
-2. **取指令。** 外层循环读取下一条请求时，Global Rank 0 调用 `/internal/next`。所有 rank 按相同顺序参与 Gloo 广播，从各自的外部 DataLoader 取得同一条指令。
+2. **取指令。** 外层循环读取下一条请求时，Global Rank 0 调用 `/internal/next`。所有 rank 按相同顺序参与 Gloo 广播，从各自的外部 `DataLoader` 取得同一条指令。
 3. **执行指令。** 根据操作类型选择执行路径。
    - `forward`、`forward_backward` 和 `train_step` 按数据并行（DP）rank 选取本地样本引用，再按 micro-batch 配置切分元数据。内部 iterator 只消费当前请求的 micro-batch。`QueueDataset` 按需调用 `to_local()`，从 Storage 读取数据并得到原生 `TensorDict`。
    - `optim_step`、`save_checkpoint` 和 `get_session_state` 由外层循环直接处理，无需读取训练数据。
@@ -124,14 +126,17 @@ Worker 初始化时建立一个覆盖全部 rank 的 **Gloo 进程组**。Global
 
 ### 5. 保存与恢复
 
-调用方在优化器更新完成后调用 `save_checkpoint(global_step)`。Trainer 保存模型、Optimizer、随机数状态和步数，通过 Future 返回检查点目录。存在未提交的累积梯度时保存会报错并中止 session。恢复时指定 `--resume-from`，保留原 HF 配置、进程数和并行设置。
+调用方在优化器更新完成后调用 `save_checkpoint(global_step)`。Trainer 保存模型、Optimizer、随机数状态和步数。Future 完成后返回 `SaveWeightsResponse`，其中的 `path` 字段指向检查点目录。存在未提交的累积梯度时保存会报错并中止 session。
+
+恢复时通过 `--resume-from` 指定该目录，保留原 HF 配置、进程数和并行设置。
 
 调用方按同一 `global_step` 保存和恢复 LR Scheduler 及数据读取进度。Trainer 的优化器更新次数和 recipe 的 `global_step` 分别记录。
 
 <a id="run"></a>
+
 ## 三、使用 Megatron 后端在单卡上运行 Trainer Service
 
-### 1. 启动
+### 1. 启动服务和客户端
 
 在 Linux CUDA 环境中执行 `uv sync --locked --extra megatron --extra dev`。若单独运行 Trainer，可在独立环境中给该命令加上 `--no-install-package verl`。现有 recipe 仍需安装 verl。以下三个终端均在仓库根目录执行 `source .venv/bin/activate`。
 
@@ -178,14 +183,16 @@ with TrainerClient("http://127.0.0.1:8080", storage) as trainer:
 batch.release()
 ```
 
-`FileStorage` 使用 Client 和所有 Worker 都能读写的共享目录。切片、拼接和赋值共享文件。所有消费这些引用的请求完成后，对原始输入和输出调用 `release()`。它会删除所有引用的文件，其他别名也会失效。示例中 `batch` 已包含输出引用，只需释放一次。
+`FileStorage` 使用 Client 和所有 Worker 都能读写的共享目录。切片、拼接和赋值共享文件。所有消费这些引用的请求完成后，对原始输入和输出调用 `release()`。**释放一个 batch 会删除它引用的所有文件，指向这些文件的其他引用也会失效。** 示例中 `batch` 已包含输出引用，只需调用一次 `batch.release()`。
 
 ### 2. 输入与运行限制
+
+B 表示 batch size，S 表示序列长度，R 表示 response 窗口的宽度。
 
 | 字段 | 形状 | 用法 |
 | --- | --- | --- |
 | `input_ids` | [B, S] | 整数，最后 R 列是 response 窗口 |
-| `attention_mask`、`position_ids` | [B, S] | 可选。缺省时所有位置有效。有效 token 的位置编号须连续 |
+| `attention_mask`、`position_ids` | [B, S] | 两者均可选。省略 `attention_mask` 时所有位置有效。有效 token 的位置编号须连续 |
 | `response_mask` | [B, R] | 选中参与 loss 的 token。每个被选中的 token 必须有前文 |
 | `old_log_probs`、`advantages` | [B, R] | PPO、GSPO 必填。另可传入同形状的 `rollout_is_weights` |
 | `weights` | [B, R] | 可选的交叉熵权重 |
@@ -202,13 +209,13 @@ python -m pytest -q tests/test_trainer*_on_cpu.py
 torchrun --standalone --nproc-per-node=1 -m pytest -q tests/test_trainer_megatron_on_gpu.py
 ```
 
-CPU 测试包含真实 HTTP 通信和两个 Gloo 进程，使用小型 PyTorch 模型验证请求处理。GPU 测试自动创建小型 Llama，比较 HF 与 Megatron 的 log probs，并检查梯度累加和断点恢复。将 `--nproc-per-node` 改为 2 可检查双卡 DP 更新后模型是否一致。
+CPU 测试包含真实 HTTP 通信和两个 Gloo 进程，使用小型 PyTorch 模型验证请求处理。GPU 测试自动创建小型 Llama，比较 HF 与 Megatron 的 log probs，并检查梯度累加和断点恢复。将 `--nproc-per-node` 改为 2 可比较两个 DP rank 在更新后对同一样本的输出。
 
 ## 四、接入新的训练后端
 
 公共 API、HTTP 通信、Worker 请求循环、数据读取、token 对齐和 loss 计算在 `src/laminar/trainer/`。Megatron 的训练引擎在 `backends/megatron/engine.py`，模型加载、优化器初始化和 checkpoint 在 `backends/megatron/setup.py`。
 
-Worker 按 `--backend` 指定的包名加载后端。接入 veOmni 时，在 `backends/veomni/__init__.py` 提供两个函数即可，无需在公共代码里注册。
+Worker 按 `--backend` 指定的包名加载后端。接入 veOmni 时，实现训练引擎并在 `backends/veomni/__init__.py` 中提供两个函数，无需在公共代码里注册。
 
 - `add_arguments(parser)` 定义后端的启动参数。Worker 统一处理 `--backend`、`--url`、`--storage-dir` 和 `--micro-batch-size`。
 - `build_engine(**kwargs)` 接收后端自己的参数，初始化默认分布式进程组，返回符合 `worker.Engine` 接口的引擎。
