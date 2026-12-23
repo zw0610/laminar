@@ -1,143 +1,148 @@
-# Laminar Trainer 设计
+# Laminar Trainer API
 
-当前实现提供独立的 Megatron Trainer Service。新增模块无需导入 verl，现有 recipe 仍走原有训练入口。veOmni 和 Tinker 的接入属于后续工作。[第三部分](#run) 给出单卡运行示例。
+English | [简体中文](trainer-api-cn.md)
 
-## 一、公共 API
+Laminar provides a standalone Megatron Trainer Service. The trainer modules run without importing verl. Existing recipes still use their original training entry points. Support for veOmni and Tinker is planned.
 
-### 1. 训练接口
+For setup instructions and a sample client, see [Run the Megatron Trainer on one GPU](#run).
 
-调用任一方法时，Client 提交请求并立即返回 `TrainerFuture[T]`。下表列出 Future 完成后得到的结果类型 `T`。
+## 1. Public API
 
-| 方法 | 操作 | 结果类型 |
+### 1.1 Training methods
+
+Each method submits a request and immediately returns a `TrainerFuture[T]`. The last column shows the type `T` you receive when the future completes.
+
+| Method | Behavior | Result type |
 | --- | --- | --- |
-| `forward(batch, loss_fn, **kwargs)` | 只执行前向计算，不产生梯度，也不改变已累加的梯度 | `ForwardBackwardOutput` |
-| `forward_backward(batch, loss_fn, **kwargs)` | 对一个 batch 执行前向和反向计算，将梯度累加到已有梯度上 | `ForwardBackwardOutput` |
-| `optim_step(optim_params=None)` | 用已累加的梯度执行一次优化器更新，然后清空梯度 | `OptimStepResponse` |
-| `train_step(batch, loss_fn, optim_params=None, **kwargs)` | 先清空已有梯度，再对整个 batch 执行前向、反向计算和一次优化器更新，最后清空梯度 | `TrainStepOutput` |
-| `save_checkpoint(global_step)` | 保存 Trainer 状态，用调用方传入的 `global_step` 标记检查点 | `SaveWeightsResponse` |
-| `get_session_state(session_id)` | 查询当前 session 的梯度累加状态 | `SessionState` |
+| `forward(batch, loss_fn, **kwargs)` | Run a forward pass without computing gradients. Leave accumulated gradients intact. | `ForwardBackwardOutput` |
+| `forward_backward(batch, loss_fn, **kwargs)` | Run forward and backward passes on one batch and add its gradients to the accumulated gradients. | `ForwardBackwardOutput` |
+| `optim_step(optim_params=None)` | Apply the accumulated gradients in one optimizer step, then clear them. | `OptimStepResponse` |
+| `train_step(batch, loss_fn, optim_params=None, **kwargs)` | Clear existing gradients, run forward and backward passes on the entire batch, take one optimizer step, and clear gradients again. | `TrainStepOutput` |
+| `save_checkpoint(global_step)` | Save the trainer state and label the checkpoint with the caller's `global_step`. | `SaveWeightsResponse` |
+| `get_session_state(session_id)` | Return the current session's gradient accumulation state. | `SessionState` |
 
-假设从空梯度开始，先调用 `forward_backward(A, "ppo")`。
+Suppose you start with no accumulated gradients and call `forward_backward(A, "ppo")`. The next call determines which samples contribute to the update.
 
-- 接着调用 `forward_backward(B, "ppo")` 和 `optim_step()`，使用 A 和 B 的累积梯度。
-- 接着调用 `train_step(B, "ppo")`，先清空 A 的梯度，只使用 B 的梯度。
+- Call `forward_backward(B, "ppo")` followed by `optim_step()` to use gradients from both A and B.
+- Call `train_step(B, "ppo")` to discard the gradients from A and update using only B.
 
-### 2. 输入
+### 1.2 Inputs
 
-- **`batch`** 使用 Laminar 自定义的 `NeoTensorDict`。它继承 `NeoProto`，按字段名保存指向 Storage 的引用。调用 `to_local()` 或 `materialize()` 时才读取实际数据。`NeoTensorDict` 本身不限定训练字段。
-- **`loss_fn`** 使用预定义名称。重算目标 token 的 log probs 时调用 `forward(batch, "cross_entropy")`，策略训练支持 `"ppo"` 和 `"gspo"`。各损失函数按需读取字段，额外参数通过 `**kwargs` 传入。
-- **`optim_params`** 覆盖本次更新的优化器参数。例如 `optim_params={"lr": lr}` 指定本次学习率，未指定时使用 Trainer 初始化时的默认值。Trainer 管理 Optimizer，调用方管理 LR Scheduler。
+- **`batch`** is a `NeoTensorDict`, a Laminar subclass of `NeoProto`. It maps field names to references in storage and reads the tensors only when you call `to_local()` or `materialize()`. The container itself imposes no training-specific schema.
+- **`loss_fn`** names a predefined loss. Call `forward(batch, "cross_entropy")` to recompute target-token log probabilities. Policy training supports `"ppo"` and `"gspo"`. Each loss reads the fields it needs and accepts extra options through `**kwargs`.
+- **`optim_params`** applies to a single optimizer step. The Megatron backend currently accepts `optim_params={"lr": lr}` to override the learning rate. If omitted, the trainer uses the value set at initialization. The trainer manages the optimizer. The caller manages the learning rate scheduler.
 
-### 3. 异步调用与返回值
+### 1.3 Asynchronous calls and results
 
-调用方可以连续提交请求，在训练期间准备下一批数据。同步代码通过 `future.result(timeout=None)` 获取结果，异步代码使用 `await future`。
+Submit several requests in sequence and prepare the next batch while training runs. Use `future.result(timeout=None)` in synchronous code or `await future` in asynchronous code.
 
-`TrainerFuture[T]` 和下列结果类型均通过 Python 的 `Protocol` 定义公共接口，供 Megatron 和后续的 veOmni 实现共用。
+Python `Protocol` classes define the interfaces for `TrainerFuture[T]` and the result types below. The Megatron backend implements these interfaces, and the planned veOmni backend will share them.
 
-| 结果类型 | 字段及含义 |
+| Result type | Fields |
 | --- | --- |
-| `ForwardBackwardOutput` | `loss_fn_output_type: str` 标识输出类型，`loss_fn_outputs: NeoTensorDict` 保存整批输出的引用，`metrics: dict[str, float]` 保存汇总指标 |
-| [`OptimStepResponse`](https://tinker-docs.thinkingmachines.ai/tinker/api-reference/types/optimstepresponse/) | `metrics: Optional[dict[str, float]]` 保存本次优化器更新的指标 |
-| `TrainStepOutput` | `metrics: dict[str, float]` 包含 loss、梯度范数等指标，`skipped_iter: bool` 表示本次是否跳过参数更新 |
-| [`SaveWeightsResponse`](https://tinker-docs.thinkingmachines.ai/tinker/api-reference/types/saveweightsresponse/) | `path: str` 为检查点路径或 URI，`type: Optional[Literal["save_weights"]]` 为可选的类型标记 |
-| `SessionState` | `accumulated_batch_size: int` 统计已完成梯度累加且梯度尚未清空的样本数，排队中和执行中的请求不计入 |
+| `ForwardBackwardOutput` | `loss_fn_output_type: str` identifies the output type. `loss_fn_outputs: NeoTensorDict` holds references to the outputs for the entire batch. `metrics: dict[str, float]` holds aggregate metrics. |
+| [`OptimStepResponse`](https://tinker-docs.thinkingmachines.ai/tinker/api-reference/types/optimstepresponse/) | `metrics: Optional[dict[str, float]]` holds metrics for this optimizer step. |
+| `TrainStepOutput` | `metrics: dict[str, float]` includes loss and gradient norm. `skipped_iter: bool` indicates whether the optimizer skipped the update. |
+| [`SaveWeightsResponse`](https://tinker-docs.thinkingmachines.ai/tinker/api-reference/types/saveweightsresponse/) | `path: str` is the checkpoint path or URI. `type: Optional[Literal["save_weights"]]` is an optional type tag. |
+| `SessionState` | `accumulated_batch_size: int` counts samples from completed requests whose gradients are still accumulated. It excludes queued and in-flight requests. |
 
-`forward` 和 `forward_backward` 共用返回类型。重算 log probs 时，调用方可以直接把输出引用挂到原 batch 上。
+`forward` and `forward_backward` return the same result type. After recomputing log probabilities, attach the output reference directly to the original batch.
 
 ```python
 result = await trainer.forward(batch, loss_fn="cross_entropy")
 batch["old_log_probs"] = result.loss_fn_outputs["logprobs"]
 ```
 
-选择 Tinker 时，在调用处分支处理输入和输出。将 `batch.to_local()` 的结果转换成 [`list[Datum]`](https://tinker-docs.thinkingmachines.ai/tinker/losses/)，再将 [Tinker 按样本返回的 `list[dict[str, TensorData]]`](https://tinker-docs.thinkingmachines.ai/tinker/api-reference/types/forwardbackwardoutput/) 转换成按字段组织的 `NeoTensorDict`。满足公共接口的 Tinker 原生对象可直接使用。
+For the planned Tinker integration, the caller will handle input and output conversion. Convert `batch.to_local()` to [`list[Datum]`](https://tinker-docs.thinkingmachines.ai/tinker/losses/) and convert [Tinker's per-sample `list[dict[str, TensorData]]`](https://tinker-docs.thinkingmachines.ai/tinker/api-reference/types/forwardbackwardoutput/) back to a `NeoTensorDict` organized by field. Native Tinker objects that satisfy the public interfaces can be used directly.
 
-## 二、Trainer Service
+## 2. Trainer Service
 
-### 1. 进程与通信
+### 2.1 Processes and communication
 
-**Trainer Service 由一个独立的 HTTP Server 进程和一组 Megatron Worker 组成。** Client 在 Laminar 调用方运行。Worker 与 Megatron pretrain 一样，通过 `torchrun` 等分布式启动器启动。
+**The Trainer Service consists of a dedicated HTTP server process and a group of Megatron workers.** The client runs in the calling Laminar process. Launch the workers with `torchrun` or another distributed launcher, as you would for Megatron pretraining.
 
 ```mermaid
 flowchart LR
     subgraph Service["Trainer Service"]
         H["HTTP Server<br/>asyncio.Queue"]
         subgraph Workers["Megatron Workers"]
-            R["Global Rank 0"] -->|"Gloo 广播指令和元数据"| W["其他 Worker"]
-            W -->|"结果引用和指标"| R
+            R["Global Rank 0"] -->|"Broadcast commands and metadata over Gloo"| W["Other workers"]
+            W -->|"Output references and metrics"| R
         end
-        R -->|"/internal/next 长轮询"| H
-        H -->|"指令或空闲信号"| R
-        R -->|"/internal/result 回传结果或错误"| H
+        R -->|"Long poll /internal/next"| H
+        H -->|"Command or idle signal"| R
+        R -->|"Return result or error via /internal/result"| H
     end
     C["Laminar Client"] <-->|"HTTP"| H
-    Workers <-->|"读写张量"| S[("Storage")]
+    Workers <-->|"Read and write tensors"| S[("Storage")]
 ```
 
-HTTP Server 在自己的进程内维护一个 FIFO `asyncio.Queue`。**只有 Global Rank 0 拉取请求。** 无论 Worker 数量多少，同一时刻最多只有一个长轮询请求。
+The HTTP server maintains a FIFO `asyncio.Queue` in its own process. **Only global rank 0 polls the server.** At most one long poll is active at a time, regardless of the number of workers.
 
-| HTTP Server 内部接口 | 用途 |
+| Internal HTTP endpoint | Purpose |
 | --- | --- |
-| `/internal/next` | Global Rank 0 通过 HTTP 长轮询获取下一条指令。Server 使用 `await asyncio.wait_for(queue.get(), timeout=...)` 限时等待，期间仍可接收 Client 提交的请求 |
-| `/internal/result` | Global Rank 0 按 `request_id` 回传结果或错误，Server 将其返回给 Client，完成对应的 Future |
+| `/internal/next` | Global rank 0 long-polls for the next command. The server waits with `await asyncio.wait_for(queue.get(), timeout=...)` and can still accept new requests during the wait. |
+| `/internal/result` | Global rank 0 sends the result or error with its `request_id`. The server forwards it to the client to complete the corresponding future. |
 
-Worker 初始化时建立一个覆盖全部 rank 的 **Gloo 进程组**。Global Rank 0 使用 [`torch.distributed.broadcast_object_list`](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/distributed/distributed_c10d.py#L3925-L3966) 广播指令、参数和完整的 `NeoTensorDict` 元数据（含 Storage 引用）。对象序列化、广播和反序列化均在主机内存中完成。模型训练通信继续使用 **NCCL**，输入和输出张量通过 **Storage** 读写。
+At startup, the workers create a **Gloo process group** spanning all ranks. Global rank 0 uses [`torch.distributed.broadcast_object_list`](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/distributed/distributed_c10d.py#L3925-L3966) to broadcast the command, arguments, and full `NeoTensorDict` metadata, including storage references. Serialization, broadcast, and deserialization use host memory. Model training uses **NCCL** for communication. Workers read input tensors from **storage** and write output tensors back to it.
 
-对象广播是阻塞调用。Server 等待入队的时限应短于 HTTP 请求和 Gloo 进程组的超时时间。到期仍无指令时，Server 返回空闲信号，Global Rank 0 将其广播给所有 rank，随后发起下一次长轮询。空闲信号不触发训练，也不改变 session 状态。HTTP 通信失败按错误处理。
+Object broadcasts block until all ranks participate. Keep the server's long-poll timeout shorter than both the HTTP request timeout and the Gloo process group timeout. If no command arrives in time, the server returns an idle signal. Global rank 0 broadcasts it and polls again. An idle signal leaves training and session state unchanged. An HTTP communication failure counts as an error.
 
-### 2. 请求执行与数据读取
+### 2.2 Request execution and data loading
 
-每个 Trainer 只有一个 session，生命周期与 Trainer 一致。请求按 Client 提交顺序执行（FIFO）。某个请求执行失败时，中止后续排队请求，失败和被中止的请求均通过各自的 Future 返回错误。
+Each trainer has one session that lasts for the trainer's lifetime. Requests run in submission order (FIFO). If a request fails, the service aborts all requests queued behind it. Each failed or aborted request reports an error through its own future.
 
-每个 Worker 都运行自己的训练循环。外部 DataLoader 使用自定义 `IterableDataset`，每次提供一条请求。Megatron 内部的 data iterator 每次提供一个 micro-batch。
+Each worker runs a training loop. The outer `DataLoader` uses a custom `IterableDataset` that yields one request at a time. Megatron's inner data iterator yields one micro-batch at a time.
 
-1. **入队。** Client 在后台按提交顺序向 HTTP Server 发送请求。上一条请求确认入队后即可发送下一条，无需等待训练完成。
-2. **取指令。** 外层循环读取下一条请求时，Global Rank 0 调用 `/internal/next`。所有 rank 按相同顺序参与 Gloo 广播，从各自的外部 DataLoader 取得同一条指令。
-3. **执行指令。** 根据操作类型选择执行路径。
-   - `forward`、`forward_backward` 和 `train_step` 按数据并行（DP）rank 选取本地样本引用，再按 micro-batch 配置切分元数据。内部 iterator 只消费当前请求的 micro-batch。`QueueDataset` 按需调用 `to_local()`，从 Storage 读取数据并得到原生 `TensorDict`。
-   - `optim_step`、`save_checkpoint` 和 `get_session_state` 由外层循环直接处理，无需读取训练数据。
-4. **回传结果。** Worker 将输出张量写回 Storage。Global Rank 0 汇总结果引用、指标或状态，通过 `/internal/result` 回传。当前请求成功完成后，外层循环才读取下一条请求。
+1. **Enqueue the request.** The client sends requests in order from a background thread. Once the server acknowledges a request, the client can submit the next one while training continues.
+2. **Fetch the command.** When the outer loop needs the next request, global rank 0 calls `/internal/next`. All ranks participate in Gloo broadcasts in the same order, so each worker's outer `DataLoader` yields the same command.
+3. **Execute the command.** The operation determines whether the worker needs training data.
+   - For `forward`, `forward_backward`, and `train_step`, the worker selects sample references for its data-parallel (DP) rank and slices the metadata into micro-batches. The inner iterator consumes only the current request's micro-batches. `QueueDataset` calls `to_local()` on demand to read tensors from storage into a native `TensorDict`.
+   - The outer loop handles `optim_step`, `save_checkpoint`, and `get_session_state` directly, without reading training data.
+4. **Return the result.** Workers write output tensors to storage. Global rank 0 collects the output references, metrics, or state and sends them to `/internal/result`. The outer loop fetches the next request only after the current request succeeds.
 
-一次 `forward_backward` 消费完当前 batch 后保留梯度。只有 `optim_step` 和 `train_step` 会触发参数更新。
+`forward_backward` retains gradients after consuming the batch. Only `optim_step` and `train_step` update model parameters.
 
-### 3. 模型加载与训练
+### 2.3 Model loading and training
 
-- **首次加载 HF 模型。** 使用 Megatron-Bridge 的 [`AutoBridge`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/v0.6.2/src/megatron/bridge/models/conversion/auto_bridge.py#L573-L629) 转换模型配置、加载 Hugging Face 权重。Bridge 只用于模型加载。
-- **训练。** Laminar 实现外层训练循环，Megatron-Core 负责分布式初始化、模型并行、前向和反向计算、优化器更新及分布式 checkpoint。
-- **梯度归一化。** 使用 `token-mean`。一次更新包含多个 `forward_backward` 请求时，按所有请求、所有 DP rank 参与 loss 计算的有效 token 总数统一归一化。`SessionState` 仍按样本数统计。
+- **Initial model load.** Megatron-Bridge's [`AutoBridge`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/v0.6.2/src/megatron/bridge/models/conversion/auto_bridge.py#L573-L629) converts the model configuration and loads Hugging Face (HF) weights. The trainer uses Bridge only for model loading.
+- **Training.** Laminar runs the outer training loop. Megatron-Core handles distributed initialization, model parallelism, forward and backward passes, optimizer steps, and distributed checkpoints.
+- **Gradient normalization.** The trainer uses `token-mean` normalization. When an update spans multiple `forward_backward` requests, the trainer divides the accumulated gradient sum once by the total number of valid loss tokens across all requests and DP ranks. `SessionState` still counts samples.
 
-### 4. 一轮 RL 训练
+### 2.4 One RL training iteration
 
-假设一次采样得到 128 条 trajectory，每 32 条更新一次参数。在这个例子中，recipe 的一个 `global_step` 包含四次优化器更新。
+Suppose a rollout produces 128 trajectories and the recipe updates the model every 32 trajectories. One recipe `global_step` then covers four optimizer steps.
 
-1. Laminar 从 rollout 结果取得 `rollout_log_probs`、reward 和 mask，计算 advantage。
-2. 调用方对整批 128 条 trajectory 执行一次 `forward(batch, "cross_entropy")`。Worker 使用更新前的模型以 [`forward_only=True`](https://github.com/NVIDIA/Megatron-LM/blob/core_v0.19.2/megatron/rl/rl_utils.py#L1449-L1527) 执行无梯度前向计算，将目标 token 的 log probs 按原样本顺序与 response 对齐后写入 Storage。
-3. 调用方将 `logprobs` 引用挂到 `old_log_probs`。启用 rollout correction 时，调用方用整批 `old_log_probs` 和 `rollout_log_probs` 计算修正权重和 mask，并在拆分前将结果写回 batch。
-4. 调用方把整批数据拆成四个 mini-batch，依次调用 `train_step`。四次更新复用同一次 `forward` 的结果。每次训练前向计算当前模型的 log probs，Trainer 据此计算 PPO 或 GSPO loss 并反向传播。
+1. Laminar computes advantages from the rollout results, which include `rollout_log_probs`, rewards, and masks.
+2. The caller runs `forward(batch, "cross_entropy")` once on all 128 trajectories. Before any updates, workers run a forward pass without gradients using [`forward_only=True`](https://github.com/NVIDIA/Megatron-LM/blob/core_v0.19.2/megatron/rl/rl_utils.py#L1449-L1527). They align target-token log probabilities with the responses, preserve the original sample order, and write the results to storage.
+3. The caller assigns the `logprobs` reference to `old_log_probs`. If rollout correction is enabled, the caller computes correction weights and masks from `old_log_probs` and `rollout_log_probs` over the full batch and adds them to the batch before splitting it.
+4. The caller splits the batch into four mini-batches and calls `train_step` on each in turn. All four updates reuse the same `forward` result. Each training pass computes log probabilities under the current model, evaluates the PPO or GSPO loss, and backpropagates.
 
-这里的 **mini-batch** 决定一次参数更新使用哪些样本，由调用方切分。**micro-batch** 是 Worker 每次送入模型的本地数据，由 Trainer 内部切分。
+The caller chooses which samples make up the **mini-batch** for each optimizer step. The trainer splits each worker's share into **micro-batches**. A worker feeds one micro-batch to the model per pass.
 
-如果 recipe 每个 `global_step` 推进一次 LR Scheduler，调用方给四次 `train_step` 传入相同的 `optim_params={"lr": lr}`，完成四次更新后再推进 Scheduler。使用 `forward_backward` 累加梯度时，在 `optim_step` 传入本次学习率。
+If the recipe advances the learning rate scheduler once per `global_step`, pass the same `optim_params={"lr": lr}` to all four `train_step` calls. Advance the scheduler after the fourth update. When accumulating gradients with `forward_backward`, pass the learning rate to `optim_step`.
 
-### 5. 保存与恢复
+### 2.5 Saving and resuming
 
-调用方在优化器更新完成后调用 `save_checkpoint(global_step)`。Trainer 保存模型、Optimizer、随机数状态和步数，通过 Future 返回检查点目录。存在未提交的累积梯度时保存会报错并中止 session。恢复时指定 `--resume-from`，保留原 HF 配置、进程数和并行设置。
+Call `save_checkpoint(global_step)` after an optimizer step. The trainer saves the model, optimizer, random number generator states, and step counters. The future returns the checkpoint directory. Saving with pending accumulated gradients raises an error and aborts the session.
 
-调用方按同一 `global_step` 保存和恢复 LR Scheduler 及数据读取进度。Trainer 的优化器更新次数和 recipe 的 `global_step` 分别记录。
+To resume, pass that directory to `--resume-from` and use the original HF configuration, process count, and parallelism settings. The caller saves and restores the learning rate scheduler and data loading progress at the same `global_step`. The trainer tracks its optimizer step count separately from the recipe's `global_step`.
 
 <a id="run"></a>
-## 三、运行 Megatron Trainer
 
-### 1. 启动
+## 3. Run the Megatron Trainer on one GPU
 
-在 Linux CUDA 环境中执行 `uv sync --locked --extra megatron --extra dev`。若单独运行 Trainer，可在独立环境中给该命令加上 `--no-install-package verl`。现有 recipe 仍需安装 verl。以下三个终端均在仓库根目录执行 `source .venv/bin/activate`。
+### 3.1 Launch the service and client
 
-第一个终端启动单进程 HTTP Server。
+On Linux with CUDA, run `uv sync --locked --extra megatron --extra dev`. To run the trainer on its own in a separate environment, add `--no-install-package verl`. Existing recipes still require verl. In each of the three terminals below, run `source .venv/bin/activate` from the repository root.
+
+In the first terminal, start the HTTP server as a single process.
 
 ```bash
 python -m laminar.trainer.server --port 8080
 ```
 
-第二个终端将 `MODEL_PATH` 设为 Megatron-Bridge 支持的 Hugging Face 文本模型目录，再启动 Worker。省略 `--backend` 时默认使用 `megatron`。
+In the second terminal, set `MODEL_PATH` to a Hugging Face text model directory that Megatron-Bridge supports. Then launch the worker. The default backend is `megatron`.
 
 ```bash
 torchrun --standalone --nproc-per-node=1 -m laminar.trainer.worker \
@@ -147,7 +152,7 @@ torchrun --standalone --nproc-per-node=1 -m laminar.trainer.worker \
   --micro-batch-size 1 --lr 1e-6
 ```
 
-第三个终端运行下面的 Python 示例。它用两条样本重算 old log probs、执行一次 GSPO 更新并保存 checkpoint。
+In the third terminal, run this Python example. It recomputes the old log probabilities for two samples, performs one GSPO update, and saves a checkpoint.
 
 ```python
 import torch
@@ -174,39 +179,41 @@ with TrainerClient("http://127.0.0.1:8080", storage) as trainer:
 batch.release()
 ```
 
-`FileStorage` 使用 Client 和所有 Worker 都能读写的共享目录。切片、拼接和赋值共享文件。所有消费这些引用的请求完成后，对原始输入和输出调用 `release()`。它会删除所有引用的文件，其他别名也会失效。示例中 `batch` 已包含输出引用，只需释放一次。
+`FileStorage` uses a shared directory that the client and every worker can read and write. Slices, concatenations, and assignments share the underlying files. Wait for all requests that use these references to finish before calling `release()` on the original inputs and outputs. **Releasing a batch deletes all files it references and invalidates every alias of those files.** In this example, `batch` already holds the output reference, so a single `batch.release()` is sufficient.
 
-### 2. 输入与运行限制
+### 3.2 Input fields and limits
 
-| 字段 | 形状 | 用法 |
+Let B be the batch size, S the sequence length, and R the width of the response window.
+
+| Field | Shape | Usage |
 | --- | --- | --- |
-| `input_ids` | [B, S] | 整数，最后 R 列是 response 窗口 |
-| `attention_mask`、`position_ids` | [B, S] | 可选。缺省时所有位置有效。有效 token 的位置编号须连续 |
-| `response_mask` | [B, R] | 选中参与 loss 的 token。每个被选中的 token 必须有前文 |
-| `old_log_probs`、`advantages` | [B, R] | PPO、GSPO 必填。另可传入同形状的 `rollout_is_weights` |
-| `weights` | [B, R] | 可选的交叉熵权重 |
+| `input_ids` | [B, S] | Integer token IDs. The last R columns form the response window. |
+| `attention_mask`, `position_ids` | [B, S] | Both are optional. Without `attention_mask`, all positions are valid. Position IDs must be consecutive across valid tokens. |
+| `response_mask` | [B, R] | Selects the tokens that contribute to the loss. Each selected token must have preceding context. |
+| `old_log_probs`, `advantages` | [B, R] | Required for PPO and GSPO. Optionally supply `rollout_is_weights` with the same shape. |
+| `weights` | [B, R] | Optional cross-entropy weights. |
 
-- 当前使用 BF16 和稠密因果注意力。支持左右 padding，暂不支持拼接多段独立序列或多模态位置编码。长序列显存和多卡吞吐需在目标模型上验证。
-- 并行参数为 `--tp`、`--pp`、`--cp`、`--ep`，默认均为 1。B 须为 DP 大小的正整数倍。本地尾批可以小于 `--micro-batch-size`。
-- 一个 Server 对应一个 Client 和一组 Worker。默认只监听本机。跨主机使用时请在可信网络中运行，为三方设置相同的 `LAMINAR_TRAINER_TOKEN`，并配置可达的 `--host` 和 `--url`。
-- 队首请求等待结果超过 `--worker-timeout`（默认 1800 秒）或 Worker 报错时，Server 中止整个 session。无法确认更新是否生效时，请重启服务并从最近成功的 checkpoint 恢复，避免重复更新。
+- The trainer uses BF16 and dense causal attention. It supports left and right padding. Packed independent sequences and multimodal position IDs are currently unsupported. Measure long-sequence memory use and multi-GPU throughput on the target model.
+- The parallelism options `--tp`, `--pp`, `--cp`, and `--ep` each default to 1. B must be a positive multiple of the DP group size. The last local micro-batch may be smaller than `--micro-batch-size`.
+- Each server handles one client and one worker group. By default, it listens only on the local host. For multiple hosts, use a trusted network, set the same `LAMINAR_TRAINER_TOKEN` on the server, client, and workers, and configure reachable `--host` and `--url` values.
+- The server aborts the entire session if a worker reports an error or if the request at the front of the queue receives no result within `--worker-timeout` (default 1,800 seconds). If you cannot tell whether an update took effect, restart the service and resume from the latest successful checkpoint to avoid applying the update twice.
 
-### 3. 测试
+### 3.3 Tests
 
 ```bash
 python -m pytest -q tests/test_trainer*_on_cpu.py
 torchrun --standalone --nproc-per-node=1 -m pytest -q tests/test_trainer_megatron_on_gpu.py
 ```
 
-CPU 测试包含真实 HTTP 通信和两个 Gloo 进程，使用小型 PyTorch 模型验证请求处理。GPU 测试自动创建小型 Llama，比较 HF 与 Megatron 的 log probs，并检查梯度累加和断点恢复。将 `--nproc-per-node` 改为 2 可检查双卡 DP 更新后模型是否一致。
+The CPU tests use a live HTTP server, two Gloo processes, and a small PyTorch model to verify request handling. The GPU test creates a small Llama model, compares HF and Megatron log probabilities, and checks gradient accumulation and checkpoint recovery. Set `--nproc-per-node` to 2 to check that both DP ranks agree after an update.
 
-## 四、接入新的训练后端
+## 4. Add a training backend
 
-公共 API、HTTP 通信、Worker 请求循环、数据读取、token 对齐和 loss 计算在 `src/laminar/trainer/`。Megatron 的训练引擎在 `backends/megatron/engine.py`，模型加载、优化器初始化和 checkpoint 在 `backends/megatron/setup.py`。
+The public API, HTTP transport, worker request loop, data loading, token alignment, and loss computation live in `src/laminar/trainer/`. The Megatron backend keeps its training engine in `backends/megatron/engine.py` and its model loading, optimizer initialization, and checkpoint code in `backends/megatron/setup.py`.
 
-Worker 按 `--backend` 指定的包名加载后端。接入 veOmni 时，在 `backends/veomni/__init__.py` 提供两个函数即可，无需在公共代码里注册。
+The worker loads the backend package named by `--backend`. To add veOmni, implement the engine and expose two functions in `backends/veomni/__init__.py`. No registration in shared code is required.
 
-- `add_arguments(parser)` 定义后端的启动参数。Worker 统一处理 `--backend`、`--url`、`--storage-dir` 和 `--micro-batch-size`。
-- `build_engine(**kwargs)` 接收后端自己的参数，初始化默认分布式进程组，返回符合 `worker.Engine` 接口的引擎。
+- `add_arguments(parser)` defines backend-specific command-line options. The worker handles `--backend`, `--url`, `--storage-dir`, and `--micro-batch-size`.
+- `build_engine(**kwargs)` receives only the backend's arguments, initializes the default distributed process group, and returns an engine that implements `worker.Engine`.
 
-实现后可用 `python -m laminar.trainer.worker --backend veomni --help` 查看该后端的参数。调用方的 Trainer API 保持不变。
+Once the backend is implemented, run `python -m laminar.trainer.worker --backend veomni --help` to see its options. The caller continues to use the same Trainer API.
