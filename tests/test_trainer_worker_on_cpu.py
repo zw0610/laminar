@@ -121,13 +121,11 @@ def test_distributed_training_service(tmp_path, monkeypatch):
                 batch["old_log_probs"] = result.loss_fn_outputs["logprobs"]
                 a = client.forward_backward(batch[:6], "ppo")
                 check = client.forward(batch[6:], "cross_entropy")
-                mid = client.get_session_state("default")
                 b = client.forward_backward(batch[6:], "ppo")
                 update = client.optim_step({"lr": 0.2})
                 saved = client.save_checkpoint(3)
-                assert mid.result().accumulated_batch_size == 6
+                torch.testing.assert_close(check.result().loss_fn_outputs.to_local()["logprobs"], expected[6:])
                 assert update.result().metrics["lr"] == 0.2
-                assert client.get_session_state("default").result().accumulated_batch_size == 0
                 assert Path(saved.result().path).is_file()
 
                 # Compare to a single full-batch update, normalized over all action tokens.
@@ -142,7 +140,7 @@ def test_distributed_training_service(tmp_path, monkeypatch):
                 discard = client.forward_backward(batch[:6], "cross_entropy")
                 trained = client.train_step(batch, "gspo").result()
                 assert trained.metrics["lr"] == 0.1 and not trained.skipped_iter
-                assert client.get_session_state("default").result().accumulated_batch_size == 0
+                assert Path(client.save_checkpoint(4).result().path).is_file()
                 after = client.forward(batch, "cross_entropy").result()
                 data["old_log_probs"] = expected
                 wanted.requires_grad_()

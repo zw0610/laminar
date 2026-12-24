@@ -19,13 +19,12 @@ from pydantic import BaseModel, ConfigDict, Field
 class Request(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    session_id: str
-    op: Literal["forward", "forward_backward", "train_step", "optim_step", "get_session_state", "save_checkpoint"]
+    op: Literal["forward", "forward_backward", "train_step", "optim_step", "save_checkpoint"]
     batch: dict | None = None
     loss_fn: str | None = None
     kwargs: dict[str, float] = Field(default_factory=dict)
     optim_params: dict[str, float] | None = None
-    global_step: int | None = Field(default=None, ge=0)
+    global_step: int | None = Field(default=None, ge=0, strict=True)
 
 
 class Result(BaseModel):
@@ -34,7 +33,7 @@ class Result(BaseModel):
     error: str | None = None
 
 
-def create_app(session_id: str = "default", poll_seconds: float = 10.0, worker_timeout: float = 1800) -> FastAPI:
+def create_app(poll_seconds: float = 10.0, worker_timeout: float = 1800) -> FastAPI:
     if not 0 < poll_seconds < 60 or worker_timeout <= 0:
         raise ValueError("poll_seconds must be in (0, 60) and worker_timeout must be positive")
     token = os.getenv("LAMINAR_TRAINER_TOKEN")
@@ -68,10 +67,10 @@ def create_app(session_id: str = "default", poll_seconds: float = 10.0, worker_t
 
     @app.post("/requests", status_code=202)
     async def submit(request: Request):
-        if request.session_id != session_id:
-            raise HTTPException(404, "Unknown session")
         if failed:
             raise HTTPException(409, f"Session aborted: {failed}")
+        if request.op == "save_checkpoint" and request.global_step is None:
+            raise HTTPException(422, "save_checkpoint requires global_step")
         request_id = uuid4().hex
         pending[request_id] = asyncio.get_running_loop().create_future()
         queue.put_nowait({"request_id": request_id, **request.model_dump()})
@@ -129,11 +128,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--session-id", default="default")
     parser.add_argument("--poll-seconds", type=float, default=10)
     parser.add_argument("--worker-timeout", type=float, default=1800)
     args = parser.parse_args()
-    app = create_app(args.session_id, args.poll_seconds, args.worker_timeout)
+    app = create_app(poll_seconds=args.poll_seconds, worker_timeout=args.worker_timeout)
     uvicorn.run(app, host=args.host, port=args.port, access_log=False, timeout_graceful_shutdown=5)
 
 

@@ -18,7 +18,6 @@ from .api import (
     ForwardBackwardOutput,
     OptimStepResponse,
     SaveWeightsResponse,
-    SessionState,
     TrainerFuture,
     TrainStepOutput,
 )
@@ -59,11 +58,6 @@ class _Checkpoint:
     type: Literal["save_weights"] | None = "save_weights"
 
 
-@dataclass
-class _State:
-    accumulated_batch_size: int
-
-
 def _decode(op: str, data: dict, storage: FileStorage):
     if op in ("forward", "forward_backward"):
         data["loss_fn_outputs"] = NeoTensorDict.from_meta(data["loss_fn_outputs"], storage)
@@ -72,7 +66,6 @@ def _decode(op: str, data: dict, storage: FileStorage):
         "optim_step": _OptimResult,
         "train_step": _TrainResult,
         "save_checkpoint": _Checkpoint,
-        "get_session_state": _State,
     }[op](**data)
 
 
@@ -89,10 +82,11 @@ def http_client(url: str, *, timeout: float) -> httpx.Client:
 class TrainerClient:
     """One submitting client per session. Use as a context manager to drain pending requests."""
 
-    def __init__(self, url: str, storage: FileStorage, *, session_id: str = "default", timeout: float = 3600):
-        self.session_id = session_id
+    def __init__(self, url: str, storage: FileStorage, *, timeout: float = 3600):
         self.storage = storage
         self._http = http_client(url, timeout=timeout)
+        # The server's worker timeout bounds execution. Keep transport timeouts for everything except the result read.
+        self._result_timeout = httpx.Timeout(timeout, read=None)
         self._submitter = ThreadPoolExecutor(1, thread_name_prefix="trainer-submit")
         self._receiver = ThreadPoolExecutor(1, thread_name_prefix="trainer-result")
         self._failed = threading.Event()
@@ -115,7 +109,7 @@ class TrainerClient:
             params["batch"] = batch.to_meta()
         if params.get("optim_params") is not None:
             params["optim_params"] = dict(params["optim_params"])
-        request = {"session_id": self.session_id, "op": op, **params}
+        request = {"op": op, **params}
         future = _Future()
         future.set_running_or_notify_cancel()
         self._submitter.submit(self._enqueue, request, future)
@@ -137,7 +131,8 @@ class TrainerClient:
 
     def _receive(self, request_id: str, op: str, future: _Future) -> None:
         try:
-            result = self._http.get(f"/results/{request_id}").raise_for_status().json()
+            response = self._http.get(f"/results/{request_id}", timeout=self._result_timeout)
+            result = response.raise_for_status().json()
             if result.get("error"):
                 raise TrainerError(result["error"])
             future.set_result(_decode(op, result["output"], self.storage))
@@ -161,6 +156,3 @@ class TrainerClient:
 
     def save_checkpoint(self, global_step: int) -> TrainerFuture[SaveWeightsResponse]:
         return self._submit("save_checkpoint", global_step=global_step)
-
-    def get_session_state(self, session_id: str) -> TrainerFuture[SessionState]:
-        return self._submit("get_session_state", session_id=session_id)

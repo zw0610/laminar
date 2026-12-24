@@ -36,10 +36,6 @@ class SaveWeightsResponse(Protocol):
     type: Literal["save_weights"] | None
 
 
-class SessionState(Protocol):
-    accumulated_batch_size: int
-
-
 class Trainer(Protocol):
     def forward(self, batch: NeoTensorDict, loss_fn: str, **kwargs) -> TrainerFuture[ForwardBackwardOutput]: ...
 
@@ -54,5 +50,3 @@ class Trainer(Protocol):
     ) -> TrainerFuture[TrainStepOutput]: ...
 
     def save_checkpoint(self, global_step: int) -> TrainerFuture[SaveWeightsResponse]: ...
-
-    def get_session_state(self, session_id: str) -> TrainerFuture[SessionState]: ...

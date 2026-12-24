@@ -20,7 +20,7 @@ import httpx
 import torch
 import torch.distributed as dist
 from tensordict import TensorDict
-from torch.utils.data import DataLoader, IterableDataset
+from torch.utils.data import IterableDataset
 
 from . import backends
 from .client import http_client
@@ -40,15 +40,15 @@ class Engine(Protocol):
     def save_checkpoint(self, global_step: int) -> str: ...
 
 
-class RequestDataset(IterableDataset):
-    """One iteration per command. Only global rank zero ever contacts HTTP."""
+class RequestDataset:
+    """Yield one command per iteration on every rank. Only rank 0 polls the server."""
 
     def __init__(self, group, http: httpx.Client | None):
         self.group = group
         self.http = http
         self.failure = None
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[dict]:
         while True:
             message = [None]
             if self.http is not None:
@@ -105,21 +105,19 @@ class WorkerSession:
         self.engine = engine
         self.storage = storage
         self.micro_batch_size = micro_batch_size
-        self.accumulated = 0
+        self._has_pending_gradients = False
 
     def _update(self, params):
-        if not self.accumulated:
+        if not self._has_pending_gradients:
             raise ValueError("No accumulated gradients")
         metrics = self.engine.step(params)
-        self.accumulated = 0
+        self._has_pending_gradients = False
         return metrics
 
     def execute(self, request: dict, group) -> dict:
         op = request["op"]
-        if op == "get_session_state":
-            return {"accumulated_batch_size": self.accumulated}
         if op == "save_checkpoint":
-            if self.accumulated:
+            if self._has_pending_gradients:
                 raise ValueError("Save checkpoints at optimizer boundaries, after optim_step")
             step = request["global_step"]
             if step is None:
@@ -138,7 +136,7 @@ class WorkerSession:
         local = batch[start : start + size]
         if op == "train_step":
             self.engine.zero_grad()
-            self.accumulated = 0
+            self._has_pending_gradients = False
 
         # The pipeline scheduler expects a fixed shape per schedule call. A smaller
         # last micro-batch gets a separate call, still within this optimizer update.
@@ -161,7 +159,7 @@ class WorkerSession:
 
         reply = {}
         if op != "forward":
-            self.accumulated += len(batch)
+            self._has_pending_gradients = True
         if op == "train_step":
             update = self._update(request["optim_params"])
             reply = {"skipped_iter": bool(update["skipped_iter"]), "metrics": update}
@@ -224,8 +222,7 @@ def run_worker(url: str, session: WorkerSession, group):
     http = http_client(url, timeout=60) if leader else None
     requests = RequestDataset(group, http)
     try:
-        # No background processes or prefetch: collectives must execute on the training rank.
-        for request in DataLoader(requests, batch_size=None, num_workers=0, generator=torch.Generator()):
+        for request in requests:
             try:
                 reply = session.execute(request, group)
             except Exception as error:
