@@ -5,11 +5,12 @@
 
 from __future__ import annotations
 
-import math
-
 import torch
 from tensordict import TensorDict
 from torch import Tensor
+
+from .tokens import binary_mask
+from .validation import validate_options
 
 
 def compute_loss(
@@ -35,6 +36,15 @@ def compute_loss(
     """
     if logprobs.ndim != 2 or not logprobs.is_floating_point():
         raise ValueError("logprobs must be a floating-point [batch, response_length] tensor")
+    validate_options(
+        loss_fn,
+        {
+            "clip_ratio": clip_ratio,
+            "clip_ratio_low": clip_ratio_low,
+            "clip_ratio_high": clip_ratio_high,
+            "clip_ratio_c": clip_ratio_c,
+        },
+    )
 
     def field(name: str) -> Tensor:
         value = batch[name]
@@ -42,7 +52,7 @@ def compute_loss(
             raise ValueError(f"{name} must match logprobs shape {tuple(logprobs.shape)}, got {tuple(value.shape)}")
         return value.detach()
 
-    mask = field("response_mask").bool()
+    mask = binary_mask(field("response_mask"), "response_mask")
     count = mask.sum()
     # Mask before exponentiation so non-finite padding cannot affect valid tokens or gradients.
     logprobs = logprobs.masked_fill(~mask, 0)
@@ -55,13 +65,9 @@ def compute_loss(
     elif loss_fn in ("ppo", "gspo"):
         low = clip_ratio if clip_ratio_low is None else clip_ratio_low
         high = clip_ratio if clip_ratio_high is None else clip_ratio_high
-        if not (0 <= low < math.inf and 0 <= high < math.inf):
-            raise ValueError("clip widths must be finite and nonnegative")
         advantages = field("advantages").masked_fill(~mask, 0)
         delta = logprobs - field("old_log_probs").masked_fill(~mask, 0)
         if loss_fn == "ppo":
-            if not 1 < clip_ratio_c < math.inf:
-                raise ValueError("PPO clip_ratio_c must be finite and greater than 1")
             delta = delta.clamp(-20, 20)
             ratio = delta.exp()
         else:

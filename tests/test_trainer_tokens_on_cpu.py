@@ -52,14 +52,14 @@ def test_compaction_preserves_explicit_positions_and_ignores_unscoreable_first_t
         {
             "input_ids": torch.tensor([[99, 1, 99, 2, 3]]),
             "attention_mask": torch.tensor([[0, 1, 0, 1, 1]]),
-            "position_ids": torch.tensor([[0, 8, 0, 9, 10]]),
+            "position_ids": torch.tensor([[99, 0, 99, 1, 2]], dtype=torch.int32),
             "response_mask": torch.tensor([[0, 0, 1, 1]]),
         },
         batch_size=[1],
     )
     tokens, positions, labels, indices, valid = prepare_tokens(batch, multiple=1)
     assert tokens.tolist() == [[1, 2, 3, 0, 0]]
-    assert positions.tolist() == [[8, 9, 10, 0, 0]]
+    assert positions.tolist() == [[0, 1, 2, 0, 0]]
     assert valid.tolist() == [[False, False, True, True]]
     assert labels.gather(1, indices).masked_fill(~valid, 0).tolist() == [[0, 0, 2, 3]]
 
@@ -70,6 +70,12 @@ def test_compaction_preserves_explicit_positions_and_ignores_unscoreable_first_t
         ("response_mask", [[1, 1, 1, 1]], "response_mask"),
         ("position_ids", [[0, 1]], "position_ids"),
         ("position_ids", [[0, 1, 0]], "consecutive position_ids"),
+        ("position_ids", [[8, 9, 10]], "starting at zero"),
+        ("position_ids", [[0.0, 1.0, 2.0]], "int32 or int64"),
+        ("attention_mask", [[0, 2, 1]], "attention_mask"),
+        ("attention_mask", [[1.0, float("nan"), 1.0]], "attention_mask"),
+        ("response_mask", [[float("inf"), 1.0]], "response_mask"),
+        ("response_mask", [[1.0, 0.5]], "response_mask"),
         ("attention_mask", [[0, 1]], "attention_mask"),
         ("attention_mask", [[0, 1, 1]], "causal context"),
         ("attention_mask", [[1, 1, 0]], "padding"),
@@ -80,3 +86,25 @@ def test_reject_invalid_layout(key, data, message):
     batch[key] = torch.tensor(data)
     with pytest.raises(ValueError, match=message):
         prepare_tokens(batch, multiple=1)
+
+
+@pytest.mark.parametrize(("real", "model_width"), [(0, 4), (3, 4), (5, 8)])
+def test_trim_padding_preserves_full_response_window(real, model_width):
+    present = torch.arange(12).view(1, -1) < real
+    batch = TensorDict(
+        {
+            "input_ids": torch.arange(12).view(1, -1),
+            "attention_mask": present.float(),
+            "response_mask": present[:, 1:],
+        },
+        batch_size=[1],
+    )
+    full = prepare_tokens(batch, multiple=4)
+    trimmed = prepare_tokens(batch, multiple=4, trim_padding=True)
+    for index in range(3):
+        torch.testing.assert_close(trimmed[index], full[index][:, :model_width])
+    indices, valid = trimmed[3:]
+    assert indices.shape == valid.shape == (1, 11)
+    torch.testing.assert_close(indices, full[3])
+    torch.testing.assert_close(valid, full[4])
+    torch.testing.assert_close(trimmed[2].gather(1, indices), full[2].gather(1, full[3]))

@@ -7,24 +7,32 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
+import math
 import os
 import secrets
+from ipaddress import ip_address
 from typing import Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+
+from .validation import validate_optim_params, validate_options
+
+_RESULT_HEARTBEAT_SECONDS = 15
 
 
 class Request(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
 
     op: Literal["forward", "forward_backward", "train_step", "optim_step", "save_checkpoint"]
     batch: dict | None = None
     loss_fn: str | None = None
-    kwargs: dict[str, float] = Field(default_factory=dict)
+    kwargs: dict[str, float | None] = Field(default_factory=dict)
     optim_params: dict[str, float] | None = None
-    global_step: int | None = Field(default=None, ge=0, strict=True)
+    global_step: int | None = Field(default=None, ge=0)
 
 
 class Result(BaseModel):
@@ -34,8 +42,8 @@ class Result(BaseModel):
 
 
 def create_app(poll_seconds: float = 10.0, worker_timeout: float = 1800) -> FastAPI:
-    if not 0 < poll_seconds < 60 or worker_timeout <= 0:
-        raise ValueError("poll_seconds must be in (0, 60) and worker_timeout must be positive")
+    if not 0 < poll_seconds < 60 or not 0 < worker_timeout < math.inf:
+        raise ValueError("poll_seconds must be in (0, 60) and worker_timeout must be positive and finite")
     token = os.getenv("LAMINAR_TRAINER_TOKEN")
 
     async def authorize(authorization: str = Header(default="")):
@@ -69,8 +77,18 @@ def create_app(poll_seconds: float = 10.0, worker_timeout: float = 1800) -> Fast
     async def submit(request: Request):
         if failed:
             raise HTTPException(409, f"Session aborted: {failed}")
-        if request.op == "save_checkpoint" and request.global_step is None:
-            raise HTTPException(422, "save_checkpoint requires global_step")
+        try:
+            if request.op in ("forward", "forward_backward", "train_step"):
+                if not request.batch or not request.loss_fn:
+                    raise ValueError(f"{request.op} requires batch and loss_fn")
+                validate_options(request.loss_fn, request.kwargs)
+                request.kwargs = {key: value for key, value in request.kwargs.items() if value is not None}
+            if request.op in ("optim_step", "train_step"):
+                validate_optim_params(request.optim_params)
+            if request.op == "save_checkpoint" and request.global_step is None:
+                raise ValueError("save_checkpoint requires global_step")
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         request_id = uuid4().hex
         pending[request_id] = asyncio.get_running_loop().create_future()
         queue.put_nowait({"request_id": request_id, **request.model_dump()})
@@ -83,9 +101,18 @@ def create_app(poll_seconds: float = 10.0, worker_timeout: float = 1800) -> Fast
         future = pending.get(request_id)
         if future is None:
             raise HTTPException(404, "Unknown request")
-        result = await asyncio.shield(future)
-        pending.pop(request_id, None)
-        return result
+
+        async def stream_result():
+            # A newline is valid leading JSON whitespace. asyncio.wait leaves
+            # the shared future intact if the reader disconnects or times out.
+            while not future.done():
+                done, _ = await asyncio.wait([future], timeout=_RESULT_HEARTBEAT_SECONDS)
+                if not done:
+                    yield b"\n"
+            pending.pop(request_id, None)
+            yield JSONResponse(future.result()).body
+
+        return StreamingResponse(stream_result(), media_type="application/json", headers={"X-Accel-Buffering": "no"})
 
     @app.post("/internal/next")
     async def next_command():
@@ -131,6 +158,16 @@ def main():
     parser.add_argument("--poll-seconds", type=float, default=10)
     parser.add_argument("--worker-timeout", type=float, default=1800)
     args = parser.parse_args()
+    try:
+        loopback = ip_address(args.host).is_loopback
+    except ValueError:
+        loopback = args.host.lower() == "localhost"
+    if not loopback and not os.getenv("LAMINAR_TRAINER_TOKEN"):
+        logging.warning(
+            "Trainer client and worker endpoints on %s are unauthenticated. "
+            "Set LAMINAR_TRAINER_TOKEN before accepting remote requests.",
+            args.host,
+        )
     app = create_app(poll_seconds=args.poll_seconds, worker_timeout=args.worker_timeout)
     uvicorn.run(app, host=args.host, port=args.port, access_log=False, timeout_graceful_shutdown=5)
 

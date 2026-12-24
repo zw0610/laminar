@@ -112,3 +112,22 @@ def test_loss_rejects_implicit_broadcast_and_invalid_options():
         compute_loss(logprobs, batch, "ppo", clip_ratio_c=1)
     with pytest.raises(ValueError, match="Unsupported loss_fn"):
         compute_loss(logprobs, batch, "invalid")
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, 0.5, -1])
+def test_loss_rejects_nonbinary_response_mask(value):
+    batch = TensorDict({"response_mask": torch.tensor([[1.0, value]])}, batch_size=[1])
+    with pytest.raises(ValueError, match="response_mask"):
+        compute_loss(torch.zeros(1, 2), batch, "cross_entropy")
+
+
+@pytest.mark.parametrize("loss_fn", ["cross_entropy", "ppo", "gspo"])
+def test_invalid_clip_options_cannot_hide_behind_defaults_or_overrides(loss_fn):
+    logprobs = torch.zeros(1, 1)
+    batch = TensorDict(
+        {"response_mask": torch.ones(1, 1), "old_log_probs": logprobs, "advantages": torch.ones(1, 1)}, batch_size=[1]
+    )
+    with pytest.raises(ValueError, match="clip_ratio"):
+        compute_loss(logprobs, batch, loss_fn, clip_ratio=math.nan, clip_ratio_low=0.1, clip_ratio_high=0.2)
+    with pytest.raises(ValueError, match="clip_ratio_c"):
+        compute_loss(logprobs, batch, loss_fn, clip_ratio_c=0.5)

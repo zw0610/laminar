@@ -4,17 +4,20 @@
 """Exercise the Trainer transport with a live HTTP server and a simulated Global Rank 0."""
 
 import asyncio
+import gc
 import socket
+import sys
 import time
 from contextlib import contextmanager
-from threading import Thread
+from threading import Event, Thread
 
+import httpx
 import pytest
 import torch
 import uvicorn
 from tensordict import TensorDict
 
-from laminar.trainer import FileStorage, NeoTensorDict, TrainerClient, TrainerError
+from laminar.trainer import FileStorage, NeoTensorDict, TrainerClient, TrainerError, server
 from laminar.trainer.client import http_client
 from laminar.trainer.server import create_app
 
@@ -51,8 +54,12 @@ def serve_trainer(poll_seconds=0.2, **kwargs):
 @pytest.mark.asyncio
 async def test_ordered_submission_and_reference_roundtrip(tmp_path, monkeypatch):
     store = FileStorage(tmp_path)
-    batch = NeoTensorDict.from_tensordict(TensorDict({"input_ids": torch.arange(2)}, [2]), store)
-    outputs = NeoTensorDict.from_tensordict(TensorDict({"logprobs": torch.zeros(2)}, [2]), store)
+    data = TensorDict(
+        {"input_ids": torch.arange(4).view(2, 2), "response_mask": torch.ones(2, 1), "advantages": torch.ones(2, 1)},
+        [2],
+    )
+    batch = NeoTensorDict.from_tensordict(data, store)
+    outputs = NeoTensorDict.from_tensordict(TensorDict({"logprobs": torch.zeros(2, 1)}, [2]), store)
     monkeypatch.setattr(FileStorage, "get", lambda *_: pytest.fail("HTTP transport materialized a tensor"))
     with (
         serve_trainer(poll_seconds=2) as url,
@@ -64,7 +71,7 @@ async def test_ordered_submission_and_reference_roundtrip(tmp_path, monkeypatch)
         with pytest.raises(TimeoutError):
             forward.result(timeout=0)
         batch["old_log_probs"] = outputs["logprobs"]
-        backward = client.forward_backward(batch, "ppo", clip_ratio=0.2)
+        backward = client.forward_backward(batch, "ppo", clip_ratio=0.2, clip_ratio_low=None, clip_ratio_high=None)
         params = {"lr": 0.01}
         update = client.optim_step(params)
         params["lr"] = 0.001
@@ -127,6 +134,62 @@ def test_client_supplied_request_id_rejected_before_enqueue():
         assert http.post("/internal/next").raise_for_status().json() is None
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 0, -1])
+def test_timeout_bounds(value):
+    with pytest.raises(ValueError, match="worker_timeout"):
+        create_app(worker_timeout=value)
+    with pytest.raises(ValueError, match="poll_seconds"):
+        create_app(poll_seconds=value)
+
+
+def test_warn_about_unprotected_remote_endpoints(monkeypatch, caplog):
+    monkeypatch.delenv("LAMINAR_TRAINER_TOKEN", raising=False)
+    monkeypatch.setattr(sys, "argv", ["server", "--host", "0.0.0.0"])
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    server.main()
+    assert "LAMINAR_TRAINER_TOKEN" in caplog.text
+    caplog.clear()
+    monkeypatch.setenv("LAMINAR_TRAINER_TOKEN", "test-token")
+    server.main()
+    assert not caplog.records
+
+
+def test_pre_enqueue_errors_fail_only_the_invalid_request(tmp_path):
+    storage = FileStorage(tmp_path)
+    data = TensorDict({"input_ids": torch.tensor([[1, 2]]), "response_mask": torch.ones(1, 1)}, [1])
+    batch = NeoTensorDict.from_tensordict(data, storage)
+    with (
+        serve_trainer(poll_seconds=2, worker_timeout=5) as url,
+        http_client(url, timeout=5) as worker,
+        TrainerClient(url, storage, timeout=5) as client,
+    ):
+        for op in ("forward", "forward_backward", "train_step"):
+            for partial in ({"batch": batch.to_meta()}, {"loss_fn": "cross_entropy"}):
+                assert worker.post("/requests", json={"op": op, **partial}).status_code == 422
+        invalid = [
+            client.save_checkpoint(-1),
+            client.forward(batch, "unknown"),
+            client.forward(batch, "cross_entropy", temperature="1.0"),
+            client.forward(batch, "cross_entropy", temperature=True),
+            client.forward(batch, "cross_entropy", temperature=None),
+            client.train_step(batch, "cross_entropy", optim_params={"lr": -1.0}),
+            client.optim_step({"lr": False}),
+            client.optim_step({"weight_decay": 0.1}),
+        ]
+        for future in invalid:
+            with pytest.raises(TrainerError, match="422"):
+                future.result(timeout=5)
+        with pytest.raises(ValueError):
+            client.optim_step({"lr": float("nan")}).result(timeout=5)
+        valid = client.save_checkpoint(3)
+        cmd = worker.post("/internal/next").raise_for_status().json()
+        assert cmd["op"] == "save_checkpoint" and cmd["global_step"] == 3
+        result = {"request_id": cmd["request_id"], "output": {"path": "step-3"}}
+        worker.post("/internal/result", json=result).raise_for_status()
+        assert valid.result(timeout=5).path == "step-3"
+    batch.release()
+
+
 def test_checkpoint_requires_nonnegative_integer_before_enqueue():
     with serve_trainer() as url, http_client(url, timeout=5) as http:
         for step in (None, -1, True, 1.0, "3"):
@@ -137,12 +200,15 @@ def test_checkpoint_requires_nonnegative_integer_before_enqueue():
         assert http.post("/internal/next").raise_for_status().json()["global_step"] == 0
 
 
-def test_result_wait_can_outlast_client_http_timeout(tmp_path):
+def test_result_wait_can_outlast_client_http_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "_RESULT_HEARTBEAT_SECONDS", 0.05)
     with (
         serve_trainer(poll_seconds=2, worker_timeout=5) as url,
         http_client(url, timeout=5) as worker,
         TrainerClient(url, FileStorage(tmp_path), timeout=0.5) as client,
     ):
+        # Scale the 60 s idle deadline down to exercise heartbeats in a short test.
+        client._result_timeout = httpx.Timeout(0.5)
         future = client.optim_step()
         cmd = worker.post("/internal/next").raise_for_status().json()
         # The caller can stop waiting while the background GET stays open.
@@ -152,6 +218,61 @@ def test_result_wait_can_outlast_client_http_timeout(tmp_path):
         worker.post("/internal/result", json=result).raise_for_status()
         assert future.result(timeout=2).metrics["lr"] == 0.01
         assert worker.get(f"/results/{cmd['request_id']}").status_code == 404
+
+
+def test_lost_result_connection_fails_queued_receives_without_more_gets(tmp_path, monkeypatch):
+    calls = []
+    accepted = Event()
+
+    def handle(request):
+        if request.method == "POST":
+            calls.append(request)
+            if len(calls) == 2:
+                accepted.set()
+            return httpx.Response(202, json={"request_id": str(len(calls))})
+        assert accepted.wait(timeout=5)
+        assert request.extensions["timeout"]["read"] == 60
+        calls.append(request)
+        raise httpx.ReadTimeout("lost result heartbeat")
+
+    http = httpx.Client(base_url="http://testserver", transport=httpx.MockTransport(handle))
+    monkeypatch.setattr("laminar.trainer.client.http_client", lambda *args, **kwargs: http)
+    with TrainerClient("http://testserver", FileStorage(tmp_path)) as client:
+        first = client.optim_step()
+        second = client.save_checkpoint(3)
+        with pytest.raises(httpx.ReadTimeout, match="heartbeat"):
+            first.result(timeout=5)
+        with pytest.raises(TrainerError, match="aborted"):
+            second.result(timeout=5)
+        assert [r.method for r in calls] == ["POST", "POST", "GET"]
+
+
+@pytest.mark.asyncio
+async def test_async_wait_timeout_followed_by_worker_error(tmp_path):
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    warnings = []
+    loop.set_exception_handler(lambda _, context: warnings.append(context["message"]))
+    try:
+        with (
+            serve_trainer(poll_seconds=2, worker_timeout=5) as url,
+            http_client(url, timeout=5) as worker,
+            TrainerClient(url, FileStorage(tmp_path), timeout=5) as client,
+        ):
+            future = client.optim_step()
+            cmd = worker.post("/internal/next").raise_for_status().json()
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(future, timeout=0.01)
+            error = {"request_id": cmd["request_id"], "error": "late worker error"}
+            worker.post("/internal/result", json=error).raise_for_status()
+            with pytest.raises(TrainerError, match="late worker error"):
+                await future
+        del future
+        await asyncio.sleep(0)
+        gc.collect()
+        assert not warnings
+    finally:
+        loop.set_exception_handler(previous)
 
 
 def test_missing_worker_expires_entire_queue_without_replay(tmp_path):

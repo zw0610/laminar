@@ -30,8 +30,9 @@ class TrainerError(RuntimeError):
 
 class _Future[T](Future[T]):
     def __await__(self):
-        # Losing a waiter must not cancel an already submitted optimizer update.
-        return asyncio.shield(asyncio.wrap_future(self)).__await__()
+        # _submit marks this future running before returning it. Cancelling one
+        # asyncio wrapper cannot cancel the request or any other waiter.
+        return asyncio.wrap_future(self).__await__()
 
 
 @dataclass
@@ -85,11 +86,12 @@ class TrainerClient:
     def __init__(self, url: str, storage: FileStorage, *, timeout: float = 3600):
         self.storage = storage
         self._http = http_client(url, timeout=timeout)
-        # The server's worker timeout bounds execution. Keep transport timeouts for everything except the result read.
-        self._result_timeout = httpx.Timeout(timeout, read=None)
+        # Each 15 s heartbeat resets the read timeout while the worker is busy.
+        self._result_timeout = httpx.Timeout(timeout, read=60)
         self._submitter = ThreadPoolExecutor(1, thread_name_prefix="trainer-submit")
         self._receiver = ThreadPoolExecutor(1, thread_name_prefix="trainer-result")
         self._failed = threading.Event()
+        self._receive_failure: str | None = None
 
     def __enter__(self):
         return self
@@ -119,9 +121,18 @@ class TrainerClient:
         try:
             if self._failed.is_set():
                 raise TrainerError("Session aborted after a previous failure")
-            response = self._http.post("/requests", json=request)
+            message = self._http.build_request("POST", "/requests", json=request)
+        except Exception as error:
+            # A local encoding error cannot have reached the server.
+            future.set_exception(error)
+            return
+        try:
+            response = self._http.send(message)
             if response.is_error:
-                raise TrainerError(f"Request rejected ({response.status_code}): {response.text}")
+                if response.status_code != 422:
+                    self._failed.set()
+                future.set_exception(TrainerError(f"Request rejected ({response.status_code}): {response.text}"))
+                return
             request_id = response.json()["request_id"]
             self._receiver.submit(self._receive, request_id, request["op"], future)
         except Exception as error:
@@ -130,6 +141,11 @@ class TrainerClient:
             future.set_exception(error)
 
     def _receive(self, request_id: str, op: str, future: _Future) -> None:
+        # A failed submission may follow valid accepted requests. Only an earlier
+        # failure in the ordered receiver invalidates all the results behind it.
+        if self._receive_failure is not None:
+            future.set_exception(TrainerError(f"Session aborted after failed result: {self._receive_failure}"))
+            return
         try:
             response = self._http.get(f"/results/{request_id}", timeout=self._result_timeout)
             result = response.raise_for_status().json()
@@ -138,6 +154,7 @@ class TrainerClient:
             future.set_result(_decode(op, result["output"], self.storage))
         except Exception as error:
             self._failed.set()
+            self._receive_failure = str(error)
             future.set_exception(error)
 
     def forward(self, batch: NeoTensorDict, loss_fn: str, **kwargs) -> TrainerFuture[ForwardBackwardOutput]:

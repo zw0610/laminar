@@ -10,16 +10,18 @@ from tensordict import TensorDict
 from torch import Tensor
 
 
-def prepare_tokens(batch: TensorDict, multiple: int) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Return compact tokens, positions, next-token labels, response indices and validity.
+def binary_mask(value: Tensor, name: str) -> Tensor:
+    """Convert a validated 0/1 mask to bool. In particular, NaN must never select a token."""
+    if value.dtype == torch.bool:
+        return value
+    if value.is_complex() or ((value != 0) & (value != 1)).any():
+        raise ValueError(f"{name} must contain only 0 or 1")
+    return value.bool()
 
-    The last R columns of input_ids are the response window. attention_mask
-    marks real tokens, whereas response_mask selects actions for the loss.
-    Tool observations remain in the context and receive log probabilities.
-    """
+
+def validate_tokens(batch: TensorDict) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Validate the dense layout and return the masks and offsets used for compaction."""
     ids, actions = batch["input_ids"], batch["response_mask"]
-    if multiple < 1:
-        raise ValueError("multiple must be positive")
     if ids.ndim != 2 or ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("input_ids must be a [batch, sequence] integer tensor")
     rows, width = ids.shape
@@ -31,36 +33,63 @@ def prepare_tokens(batch: TensorDict, multiple: int) -> tuple[Tensor, Tensor, Te
     elif present.shape != ids.shape:
         raise ValueError("attention_mask must match input_ids")
     else:
-        present = present.bool()
+        present = binary_mask(present, "attention_mask")
 
-    # Stable partition. The kth real token goes to k-1, and padding is moved
-    # behind the real tokens. Every scatter destination is unique.
     ordinal = present.cumsum(dim=1)
-    padding_offset = torch.arange(width, device=ids.device) - ordinal
-    destination = torch.where(present, ordinal - 1, ordinal[:, -1:] + padding_offset)
-    padded_width = (width + multiple - 1) // multiple * multiple
-
-    def compact(values: Tensor) -> Tensor:
-        output = ids.new_zeros((rows, padded_width), dtype=torch.long)
-        return output.scatter_(1, destination, values.long().masked_fill(~present, 0))
-
     position_ids = batch.get("position_ids", None)
-    if position_ids is not None and position_ids.shape != ids.shape:
-        raise ValueError("position_ids must match input_ids")
-    tokens = compact(ids)
-    positions = compact(ordinal - 1 if position_ids is None else position_ids)
     if position_ids is not None:
-        # Dense causal attention does not reset RoPE at packed example boundaries.
-        real = torch.arange(padded_width, device=ids.device) < ordinal[:, -1:]
-        if (real[:, 1:] & (positions.diff(dim=1) != 1)).any():
-            raise ValueError("Dense training requires consecutive position_ids on real tokens")
-    labels = torch.zeros_like(tokens)
-    labels[:, :-1] = tokens[:, 1:]
+        if position_ids.shape != ids.shape or position_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("position_ids must match input_ids shape and use int32 or int64")
+        # Dense Megatron RoPE and YaRN derive positions from sequence length, ignoring offsets.
+        if (present & (position_ids != ordinal - 1)).any():
+            raise ValueError("Dense training requires consecutive position_ids starting at zero on real tokens")
 
     # The logit *before* a token scores that token, including the first reply.
     start = width - actions.size(1)
     indices = ordinal[:, start:] - 2
     valid = present[:, start:] & (indices >= 0)
-    if (actions.bool() & ~valid).any():
+    if (binary_mask(actions, "response_mask") & ~valid).any():
         raise ValueError("response_mask selects padding or a token without causal context")
-    return tokens, positions, labels, indices.masked_fill(~valid, 0), valid
+    return present, ordinal, indices.masked_fill(~valid, 0), valid
+
+
+def prepare_tokens(
+    batch: TensorDict,
+    multiple: int,
+    *,
+    layout: tuple[Tensor, Tensor, Tensor, Tensor] | None = None,
+    trim_padding: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Return compact tokens, positions, next-token labels, response indices and validity.
+
+    The last R columns of input_ids are the response window. attention_mask
+    marks real tokens, whereas response_mask selects actions for the loss.
+    Tool observations remain in the context and receive log probabilities.
+    """
+    if multiple < 1:
+        raise ValueError("multiple must be positive")
+    present, ordinal, indices, valid = validate_tokens(batch) if layout is None else layout
+    ids = batch["input_ids"]
+    rows, width = ids.shape
+
+    # Stable partition. The kth real token goes to k-1, and padding is moved
+    # behind the real tokens. Every scatter destination is unique.
+    padding_offset = torch.arange(width, device=ids.device) - ordinal
+    destination = torch.where(present, ordinal - 1, ordinal[:, -1:] + padding_offset)
+    padded_width = (width + multiple - 1) // multiple * multiple
+    model_width = padded_width
+    if trim_padding:
+        # Keep one aligned block even when every row is padding. The response window stays unchanged.
+        length = max(1, int(ordinal[:, -1].max()))
+        model_width = (length + multiple - 1) // multiple * multiple
+
+    def compact(values: Tensor) -> Tensor:
+        output = ids.new_zeros((rows, padded_width), dtype=torch.long)
+        output.scatter_(1, destination, values.long().masked_fill(~present, 0))
+        return output[:, :model_width].contiguous()
+
+    tokens = compact(ids)
+    positions = compact(ordinal - 1)
+    labels = torch.zeros_like(tokens)
+    labels[:, :-1] = tokens[:, 1:]
+    return tokens, positions, labels, indices, valid
