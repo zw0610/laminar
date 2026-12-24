@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import time
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -25,6 +26,7 @@ from torch.utils.data import IterableDataset
 from . import backends
 from .client import http_client
 from .storage import FileStorage, NeoTensorDict
+from .validation import validate_batch, validate_optim_params, validate_options
 
 
 class Engine(Protocol):
@@ -32,7 +34,14 @@ class Engine(Protocol):
     dp_size: int
 
     def run(
-        self, batches: Iterator[TensorDict], count: int, loss_fn: str, *, forward_only: bool, **kwargs
+        self,
+        batches: Iterator[TensorDict],
+        count: int,
+        loss_fn: str,
+        *,
+        forward_only: bool,
+        return_logprobs: bool = True,
+        **kwargs,
     ) -> tuple[torch.Tensor | None, dict[str, float]]: ...
 
     def zero_grad(self) -> None: ...
@@ -48,13 +57,28 @@ class RequestDataset:
         self.http = http
         self.failure = None
 
+    def _poll(self):
+        # A read failure can mean the server has already handed out a command.
+        # Retry only when the connection itself could not be established.
+        for delay in (0.25, 0.5, 1.0, None):
+            try:
+                return (
+                    self.http.post("/internal/next", timeout=httpx.Timeout(60, connect=5, read=90))
+                    .raise_for_status()
+                    .json()
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if delay is None:
+                    raise
+                time.sleep(delay)
+
     def __iter__(self) -> Iterator[dict]:
         while True:
             message = [None]
             if self.http is not None:
                 try:
                     if not self.failure:
-                        message[0] = self.http.post("/internal/next").raise_for_status().json()
+                        message[0] = self._poll()
                 except Exception as error:
                     self.failure = str(error)
                 if self.failure:
@@ -114,6 +138,34 @@ class WorkerSession:
         self._has_pending_gradients = False
         return metrics
 
+    def _batches(self, local: NeoTensorDict, loss_fn: str, group) -> Iterator[TensorDict]:
+        dataset = QueueDataset(local, self.micro_batch_size)
+        pp = getattr(self.engine, "pipeline_parallel_size", 1)
+        ep = getattr(self.engine, "expert_parallel_size", 1)
+        if pp == ep == 1:
+            return iter(dataset)
+
+        # Check even the tail before a peer can block in pipeline P2P
+        # or an expert all-to-all. Keep the mmap views until execution.
+        with _check_computation(group):
+            if getattr(self.engine, "shape_only", False):
+                # Intermediate stages only need the width from one mmap header.
+                row = self.storage.get(local["input_ids"].slice(0, 1))
+                ids = row.new_empty((len(local), row.size(1)), device="meta")
+                shapes = TensorDict({"input_ids": ids}, [len(local)])
+                return iter(shapes.split(self.micro_batch_size))
+
+            checked = []
+            shape = None
+            for part in dataset:
+                validate_batch(part, loss_fn)
+                current = (part["input_ids"].size(1), part["response_mask"].size(1))
+                if shape is not None and shape != current:
+                    raise ValueError("Inconsistent sequence or response width within a shard")
+                shape = current
+                checked.append(part)
+            return iter(checked)
+
     def execute(self, request: dict, group) -> dict:
         op = request["op"]
         if op == "save_checkpoint":
@@ -123,24 +175,26 @@ class WorkerSession:
             if step is None:
                 raise ValueError("Missing global_step")
             return {"path": self.engine.save_checkpoint(step), "type": "save_weights"}
+        if op in ("train_step", "optim_step"):
+            validate_optim_params(request["optim_params"])
         if op == "optim_step":
             return {"metrics": self._update(request["optim_params"])}
         if op not in ("forward", "forward_backward", "train_step"):
             raise ValueError(f"Unsupported operation: {op}")
 
+        validate_options(request["loss_fn"], request["kwargs"])
         batch = NeoTensorDict.from_meta(request["batch"], self.storage)
         size, remainder = divmod(len(batch), self.engine.dp_size)
         if remainder or not size:
             raise ValueError(f"Batch size {len(batch)} must be positive and divisible by DP size {self.engine.dp_size}")
         start = self.engine.dp_rank * size
-        local = batch[start : start + size]
+        batches = self._batches(batch[start : start + size], request["loss_fn"], group)
         if op == "train_step":
             self.engine.zero_grad()
             self._has_pending_gradients = False
 
         # The pipeline scheduler expects a fixed shape per schedule call. A smaller
         # last micro-batch gets a separate call, still within this optimizer update.
-        batches = iter(QueueDataset(local, self.micro_batch_size))
         full, tail = divmod(size, self.micro_batch_size)
         outputs = []
         totals = Counter()
@@ -149,11 +203,16 @@ class WorkerSession:
                 if not count:
                     continue
                 logprobs, sums = self.engine.run(
-                    batches, count, request["loss_fn"], forward_only=op == "forward", **request["kwargs"]
+                    batches,
+                    count,
+                    request["loss_fn"],
+                    forward_only=op == "forward",
+                    return_logprobs=op != "train_step",
+                    **request["kwargs"],
                 )
                 if logprobs is not None:
                     outputs.append(logprobs)
-                    totals.update(sums)
+                totals.update(sums)
             if any(not math.isfinite(value) for value in totals.values()):
                 raise ValueError("Non-finite loss or metrics")
 
@@ -169,7 +228,7 @@ class WorkerSession:
                 "loss_fn_output_type": request["loss_fn"],
                 "loss_fn_outputs": NeoTensorDict.from_tensordict(result, self.storage).to_meta(),
             }
-        if outputs:
+        if totals:
             reply.update(dp_rank=self.engine.dp_rank, sums=dict(totals))
         return reply
 
@@ -194,6 +253,15 @@ class WorkerSession:
         return result
 
 
+def _release_outputs(replies, storage):
+    for reply in replies:
+        if "loss_fn_outputs" in reply:
+            try:
+                NeoTensorDict.from_meta(reply["loss_fn_outputs"], storage).release()
+            except OSError:
+                logging.exception("Failed to remove partial trainer output")
+
+
 def _finish(http, session, request, replies):
     error = next((r["error"] for r in replies if "error" in r), None)
     result = {"request_id": request["request_id"]}
@@ -206,14 +274,16 @@ def _finish(http, session, request, replies):
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
     if error:
-        for reply in replies:
-            if "loss_fn_outputs" in reply:
-                try:
-                    NeoTensorDict.from_meta(reply["loss_fn_outputs"], session.storage).release()
-                except OSError:
-                    logging.exception("Failed to remove partial trainer output")
+        _release_outputs(replies, session.storage)
         result["error"] = error
-    http.post("/internal/result", json=result).raise_for_status()
+    try:
+        http.post("/internal/result", json=result).raise_for_status()
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.HTTPStatusError) as exc:
+        # Only a connection failure or explicit rejection proves the client
+        # cannot have received these references. A lost response is ambiguous.
+        if not error and (not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code in (401, 409, 422)):
+            _release_outputs(replies, session.storage)
+        raise
     return error
 
 
@@ -260,7 +330,7 @@ def main(argv: list[str] | None = None):
     micro_batch_size = args.pop("micro_batch_size")
     try:
         engine = backend.build_engine(**args)
-        control_group = dist.new_group(backend="gloo", timeout=timedelta(minutes=30))
+        control_group = dist.new_group(backend="gloo", timeout=timedelta(seconds=args.get("distributed_timeout", 1800)))
         run_worker(url, WorkerSession(engine, storage, micro_batch_size), control_group)
     finally:
         if dist.is_initialized():

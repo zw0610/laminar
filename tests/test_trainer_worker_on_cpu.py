@@ -8,7 +8,9 @@ import time
 from collections import Counter
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
+import httpx
 import pytest
 import torch
 import torch.distributed as dist
@@ -18,8 +20,112 @@ from tensordict import TensorDict
 from laminar.trainer import FileStorage, NeoTensorDict, TrainerClient, TrainerError
 from laminar.trainer.backends.megatron.engine import _cp_logprobs, _cp_slice
 from laminar.trainer.losses import compute_loss
-from laminar.trainer.worker import WorkerSession, run_worker
+from laminar.trainer.worker import RequestDataset, WorkerSession, _finish, run_worker
 from test_trainer_http_on_cpu import serve_trainer
+
+
+def test_poll_retries_only_before_dispatch(monkeypatch):
+    sleep = Mock()
+    monkeypatch.setattr("laminar.trainer.worker.time.sleep", sleep)
+    calls = []
+
+    def poll(request):
+        calls.append(request)
+        assert request.url.path == "/internal/next"
+        assert request.extensions["timeout"]["read"] > 60
+        if len(calls) == 1:
+            raise httpx.ConnectError("worker started first")
+        if len(calls) == 2:
+            return httpx.Response(200, json={"request_id": "ready"})
+        raise httpx.ReadTimeout("response lost")
+
+    with httpx.Client(base_url="http://trainer", transport=httpx.MockTransport(poll)) as http:
+        dataset = RequestDataset(None, http)
+        assert dataset._poll() == {"request_id": "ready"}
+        with pytest.raises(httpx.ReadTimeout):
+            dataset._poll()
+        assert len(calls) == 3
+        sleep.assert_called_once()
+        http.post = Mock(side_effect=httpx.ConnectTimeout("offline"))
+        with pytest.raises(httpx.ConnectTimeout):
+            dataset._poll()
+        assert http.post.call_count == 4
+
+
+@pytest.mark.parametrize("failure", [409, 422, httpx.ConnectError("offline"), httpx.ReadError("lost response")])
+def test_failed_result_cleans_up_only_definitely_undelivered_outputs(tmp_path, failure):
+    store = FileStorage(tmp_path)
+    scores = TensorDict({"logprobs": torch.ones(1, 2)}, [1])
+    result = NeoTensorDict.from_tensordict(scores, store)
+    replies = [{"dp_rank": 0, "sums": {"tokens": 2, "loss": 1.0}, "loss_fn_outputs": result.to_meta()}]
+    session = WorkerSession(Mock(dp_size=1), store, 1)
+
+    def fail(request):
+        if isinstance(failure, Exception):
+            raise failure
+        return httpx.Response(failure)
+
+    with httpx.Client(base_url="http://trainer", transport=httpx.MockTransport(fail)) as http:
+        with pytest.raises(httpx.HTTPError):
+            _finish(http, session, {"op": "forward", "request_id": "r"}, replies)
+    if isinstance(failure, httpx.ReadError):
+        torch.testing.assert_close(result.to_local()["logprobs"], scores["logprobs"])
+        result.release()
+    assert not list(tmp_path.glob("*.pt"))
+
+
+def test_train_step_rejects_invalid_lr_before_reset_or_schedule(tmp_path):
+    session = WorkerSession(Mock(), FileStorage(tmp_path), 1)
+    with pytest.raises(ValueError, match="lr"):
+        session.execute({"op": "train_step", "optim_params": {"lr": -1}}, None)
+    session.engine.zero_grad.assert_not_called()
+    session.engine.run.assert_not_called()
+
+
+def _check_distributed_preflight(rank, group, store):
+    # Simulate one intermediate stage and the loss stage. Only the latter
+    # reads the invalid mask in the tail. Neither may enter the schedule.
+    engine = Mock(dp_size=1, dp_rank=0, pipeline_parallel_size=3, expert_parallel_size=1, shape_only=rank == 0)
+    session = WorkerSession(engine, store, 2)
+    mask = torch.ones(3, 2)
+    mask[2, 1] = torch.nan
+    data = TensorDict({"input_ids": torch.ones(3, 5, dtype=torch.long), "response_mask": mask}, [3])
+    batch = NeoTensorDict.from_tensordict(data, store)
+    request = {
+        "op": "train_step",
+        "optim_params": None,
+        "loss_fn": "cross_entropy",
+        "kwargs": {},
+        "batch": batch.to_meta(),
+    }
+    with pytest.raises(RuntimeError, match="Rank 1: ValueError: response_mask"):
+        session.execute(request, group)
+    engine.run.assert_not_called()
+    engine.zero_grad.assert_not_called()
+    batch.release()
+    mask[2, 1] = 1
+    batch = NeoTensorDict.from_tensordict(data, store)
+    parts = list(session._batches(batch, "cross_entropy", group))
+    assert [tuple(part["input_ids"].shape) for part in parts] == [(2, 5), (1, 5)]
+    if rank == 0:
+        assert all(part["input_ids"].is_meta and "response_mask" not in part for part in parts)
+    else:
+        assert all(not part["input_ids"].is_meta and "response_mask" in part for part in parts)
+    batch.release()
+
+    # EP ranks own different rows. A malformed tail on one DP shard must
+    # prevent its peer from entering the first expert all-to-all.
+    engine = Mock(dp_size=2, dp_rank=rank, pipeline_parallel_size=1, expert_parallel_size=2, shape_only=False)
+    session = WorkerSession(engine, store, 2)
+    data = torch.cat([data, data])
+    data["response_mask"][5, 1] = 2
+    batch = NeoTensorDict.from_tensordict(data, store)
+    request["batch"] = batch.to_meta()
+    with pytest.raises(RuntimeError, match="Rank 1: ValueError: response_mask"):
+        session.execute(request, group)
+    engine.run.assert_not_called()
+    engine.zero_grad.assert_not_called()
+    batch.release()
 
 
 class _CPUTrainingEngine:
@@ -36,7 +142,7 @@ class _CPUTrainingEngine:
         self.theta.grad = None
         self.tokens = torch.zeros(())
 
-    def run(self, batches, count, loss_fn, *, forward_only, **kwargs):
+    def run(self, batches, count, loss_fn, *, forward_only, return_logprobs=True, **kwargs):
         results, sums = [], Counter()
         with torch.set_grad_enabled(not forward_only):
             for _ in range(count):
@@ -48,10 +154,11 @@ class _CPUTrainingEngine:
                 if not forward_only:
                     loss.backward()
                     self.tokens += n
-                results.append(lp.detach())
+                if return_logprobs:
+                    results.append(lp.detach())
                 sums.update({k: v.item() for k, v in metrics.items()})
                 sums["tokens"] += n.item()
-        return torch.cat(results), dict(sums)
+        return (torch.cat(results) if return_logprobs else None), dict(sums)
 
     def step(self, optim_params):
         lr = (optim_params or {}).get("lr", 0.1)
@@ -75,6 +182,7 @@ def _worker(rank, url, root):
     )
     try:
         group = dist.new_group(backend="gloo", timeout=timedelta(seconds=15))
+        _check_distributed_preflight(rank, group, FileStorage(root))
         # Check the same mirrored sequence layout used by Megatron CP.
         full = torch.arange(16, dtype=torch.float32).view(2, 8)
         local = _cp_slice(full, rank, 2).requires_grad_()
@@ -139,6 +247,7 @@ def test_distributed_training_service(tmp_path, monkeypatch):
                 # train_step discards any prior accumulation, and lr override is not sticky.
                 discard = client.forward_backward(batch[:6], "cross_entropy")
                 trained = client.train_step(batch, "gspo").result()
+                assert trained.metrics["tokens"] == mask.sum().item() and "loss" in trained.metrics
                 assert trained.metrics["lr"] == 0.1 and not trained.skipped_iter
                 assert Path(client.save_checkpoint(4).result().path).is_file()
                 after = client.forward(batch, "cross_entropy").result()

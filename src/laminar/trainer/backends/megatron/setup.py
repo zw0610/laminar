@@ -8,7 +8,11 @@ from __future__ import annotations
 import math
 import os
 import random
+import shutil
+import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -29,14 +33,35 @@ class MegatronConfig:
     lr: float = 1e-6
     seed: int = 1234
     weight_decay: float = 0.01
+    clip_grad: float = 1.0
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.999
+    adam_eps: float = 1e-8
+    distributed_timeout: float = 1800
+    recompute_granularity: str | None = None
+    recompute_method: str | None = None
+    recompute_num_layers: int | None = None
 
     def __post_init__(self):
         if min(self.tp, self.pp, self.cp, self.ep) < 1:
             raise ValueError("Parallel sizes must be positive")
-        for name in ("lr", "weight_decay"):
+        for name in ("lr", "weight_decay", "clip_grad"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
+        for name in ("adam_beta1", "adam_beta2"):
+            if not 0 <= getattr(self, name) < 1:
+                raise ValueError(f"{name} must be in [0, 1)")
+        for name in ("adam_eps", "distributed_timeout"):
+            if not 0 < getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be finite and positive")
+        if self.recompute_granularity not in (None, "selective", "full"):
+            raise ValueError("recompute_granularity must be selective or full")
+        if self.recompute_granularity == "full":
+            if self.recompute_method not in ("block", "uniform") or (self.recompute_num_layers or 0) < 1:
+                raise ValueError("Full recomputation requires a block or uniform method and a positive layer count")
+        elif self.recompute_method is not None or self.recompute_num_layers is not None:
+            raise ValueError("recompute_method and recompute_num_layers require full recomputation")
 
     @property
     def parallel_sizes(self) -> dict[str, int]:
@@ -69,6 +94,9 @@ def _load_model(config: MegatronConfig):
         "sequence_parallel": config.tp > 1,
         "virtual_pipeline_model_parallel_size": None,
         "pipeline_dtype": torch.bfloat16,
+        "recompute_granularity": config.recompute_granularity,
+        "recompute_method": config.recompute_method,
+        "recompute_num_layers": config.recompute_num_layers,
         "calculate_per_token_loss": True,
         "hidden_dropout": 0.0,
         "attention_dropout": 0.0,
@@ -77,14 +105,24 @@ def _load_model(config: MegatronConfig):
     }
     if provider.num_moe_experts:
         overrides.update(
-            moe_token_dispatcher_type="alltoall", moe_aux_loss_coeff=0.0, moe_router_load_balancing_type="none"
+            moe_token_dispatcher_type="alltoall",
+            moe_aux_loss_coeff=0.0,
+            moe_z_loss_coeff=None,
+            moe_router_load_balancing_type="none",
         )
     provider.apply_overrides_and_finalize(dtype=torch.bfloat16, overrides=overrides)
     # Eager gradient reductions would synchronize *per request* instead of once at optim_step.
     ddp = DistributedDataParallelConfig(
         use_distributed_optimizer=True, grad_reduce_in_fp32=True, overlap_grad_reduce=False, overlap_param_gather=False
     )
-    return provider.provide_distributed_model(ddp_config=ddp, bf16=True)
+    model = provider.provide_distributed_model(ddp_config=ddp, bf16=True)
+    if provider.num_moe_experts:
+        # Keep the pretrained routing bias, but never update it from padded-token counts.
+        for chunk in model:
+            for module in chunk.modules():
+                if hasattr(module, "frozen_expert_bias") and getattr(module, "expert_bias", None) is not None:
+                    module.frozen_expert_bias = True
+    return model
 
 
 def _rng_state() -> dict:
@@ -107,6 +145,20 @@ def _restore_rng_state(state: dict):
     torch.set_rng_state(state["cpu"])
     torch.cuda.set_rng_state(state["cuda"])
     get_cuda_rng_tracker().set_states(state["tracker"])
+
+
+def _checkpoint_on_rank_zero(action: Callable[[], Path]) -> Path:
+    """Share the directory name or filesystem error before any rank can continue."""
+    result = [None, None]
+    if dist.get_rank() == 0:
+        try:
+            result[0] = action()
+        except Exception as error:
+            result[1] = f"{type(error).__name__}: {error}"
+    dist.broadcast_object_list(result, src=0)
+    if result[1] is not None:
+        raise RuntimeError(result[1])
+    return result[0]
 
 
 @dataclass
@@ -139,15 +191,29 @@ class MegatronState:
         from megatron.core import dist_checkpointing
 
         path = Path(self.config.checkpoint_dir) / f"global_step_{global_step}"
-        path.mkdir(parents=True, exist_ok=True)
-        shards = self._shards(loading=False)
-        shards.update(
-            global_step=global_step,
-            optimizer_steps=self.optimizer_steps,
-            world_size=dist.get_world_size(),
-            parallel_sizes=self.config.parallel_sizes,
-        )
-        dist_checkpointing.save(shards, str(path))
+
+        def prepare() -> Path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists():
+                raise FileExistsError(f"Checkpoint already exists: {path}")
+            return Path(tempfile.mkdtemp(prefix=f".{path.name}.", dir=path.parent))
+
+        staging = _checkpoint_on_rank_zero(prepare)
+        try:
+            shards = self._shards(loading=False)
+            shards.update(
+                global_step=global_step,
+                optimizer_steps=self.optimizer_steps,
+                world_size=dist.get_world_size(),
+                parallel_sizes=self.config.parallel_sizes,
+            )
+            # A synchronous Megatron save ends with a barrier after all shards and metadata.
+            dist_checkpointing.save(shards, str(staging))
+            _checkpoint_on_rank_zero(lambda: staging.rename(path))
+        except Exception:
+            if dist.get_rank() == 0:
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
         self.global_step = global_step
         return str(path)
 
@@ -175,12 +241,14 @@ def build_megatron(config: MegatronConfig) -> MegatronState:
         raise RuntimeError("Megatron trainer workers require CUDA")
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     if not dist.is_initialized():
-        dist.init_process_group(backend="nccl")
+        dist.init_process_group(backend="nccl", timeout=timedelta(seconds=config.distributed_timeout))
 
     from megatron.core import parallel_state, tensor_parallel
     from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 
-    parallel_state.initialize_model_parallel(**config.parallel_sizes)
+    parallel_state.initialize_model_parallel(
+        **config.parallel_sizes, distributed_timeout_minutes=config.distributed_timeout / 60
+    )
     random.seed(config.seed)
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
@@ -189,15 +257,22 @@ def build_megatron(config: MegatronConfig) -> MegatronState:
     optimizer_config = OptimizerConfig(
         lr=config.lr,
         weight_decay=config.weight_decay,
+        clip_grad=config.clip_grad,
+        adam_beta1=config.adam_beta1,
+        adam_beta2=config.adam_beta2,
+        adam_eps=config.adam_eps,
+        decoupled_weight_decay=True,
         bf16=True,
         params_dtype=torch.bfloat16,
         use_distributed_optimizer=True,
     )
     optimizer = get_megatron_optimizer(optimizer_config, model)
-    # Without Megatron's scheduler we must honor no-decay groups ourselves.
-    for group in optimizer.param_groups:
-        group["weight_decay"] = config.weight_decay * group["wd_mult"]
     state = MegatronState(config=config, model=model, optimizer=optimizer)
     if config.resume_from is not None:
         state.restore(config.resume_from)
+    # FusedAdam reads these from the groups that load_state_dict replaces on resume.
+    for group in optimizer.param_groups:
+        group["weight_decay"] = config.weight_decay * group["wd_mult"]
+        group["betas"] = (config.adam_beta1, config.adam_beta2)
+        group["eps"] = config.adam_eps
     return state

@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import math
 from collections import Counter
 from collections.abc import Iterator
 from itertools import chain
@@ -16,6 +15,7 @@ from tensordict import TensorDict
 
 from ...losses import compute_loss
 from ...tokens import prepare_tokens
+from ...validation import validate_batch, validate_optim_params, validate_options
 from .setup import MegatronState
 
 
@@ -48,6 +48,21 @@ class MegatronEngine:
         self.device = next(state.model[0].parameters()).device
         self.dp_rank = ps.get_data_parallel_rank()
         self.dp_size = ps.get_data_parallel_world_size()
+        self.pipeline_parallel_size = state.config.pp
+        self.expert_parallel_size = state.config.ep
+        self.trim_padding = state.config.pp == state.config.ep == 1
+        self.shape_only = False
+        if state.config.pp > 2 and not (ps.is_pipeline_first_stage() or ps.is_pipeline_last_stage()):
+            from megatron.core.models.gpt import GPTModel
+            from megatron.core.utils import unwrap_model
+
+            gpt = unwrap_model(state.model[0])
+            # Dense middle stages derive rotary positions from the incoming activation.
+            self.shape_only = (
+                isinstance(gpt, GPTModel)
+                and gpt.position_embedding_type in ("rope", "yarn")
+                and not (gpt.pre_process or gpt.post_process or gpt.mtp_process)
+            )
         self.cp_group = ps.get_context_parallel_group()
         self.tp_group = ps.get_tensor_model_parallel_group()
         self.output_rank = ps.is_pipeline_last_stage() and self.tp_group.rank() == self.cp_group.rank() == 0
@@ -79,24 +94,30 @@ class MegatronEngine:
         loss_fn: str,
         *,
         forward_only: bool,
+        return_logprobs: bool = True,
         temperature: float = 1.0,
         **kwargs,
     ) -> tuple[torch.Tensor | None, dict[str, float]]:
         from megatron.core.tensor_parallel import vocab_parallel_cross_entropy
 
-        if not math.isfinite(temperature) or temperature <= 0:
-            raise ValueError("temperature must be positive and finite")
+        validate_options(loss_fn, {"temperature": temperature, **kwargs})
         cp = self.cp_group
         multiple = self.tp_group.size() * (2 * cp.size() if cp.size() > 1 else 1)
-        first = next(batches)
+        # The worker preflights the entire PP shard before scheduling. Keep the normal path lazy.
+        checked = ((batch, None if self.shape_only else validate_batch(batch, loss_fn)) for batch in batches)
+        first, layout = next(checked)
         length = first["input_ids"].size(1)
         seq_length = (length + multiple - 1) // multiple * multiple
         outputs = []
         totals = Counter()
 
         def forward_step(iterator, model, *unused):
-            batch = next(iterator)
-            tokens, positions, labels, indices, valid = prepare_tokens(batch, multiple)
+            batch, layout = next(iterator)
+            if self.shape_only:
+                return model(None, None, attention_mask=None, runtime_gather_output=False), None
+            tokens, positions, labels, indices, valid = prepare_tokens(
+                batch, multiple, layout=layout, trim_padding=self.trim_padding
+            )
             tokens, positions, labels = (
                 _cp_slice(tensor, cp.rank(), cp.size()).to(self.device, non_blocking=True)
                 for tensor in (tokens, positions, labels)
@@ -106,16 +127,19 @@ class MegatronEngine:
             def loss_step(shard):
                 # Only the last PP stage evaluates the loss. Never gather the vocabulary.
                 if temperature != 1.0:
-                    shard = shard / temperature
+                    shard = shard.float() / temperature
                 local = -vocab_parallel_cross_entropy(shard.contiguous(), labels, tp_group=self.tp_group)
                 full = _cp_logprobs(local, cp)
                 logprobs = full.gather(1, indices.to(self.device)).masked_fill(~valid.to(self.device), 0)
                 fields = batch.select(
                     "response_mask", "old_log_probs", "advantages", "rollout_is_weights", "weights", strict=False
                 )
+                # The host already checked the mask's values. Avoid a device sync in compute_loss.
+                fields["response_mask"] = fields["response_mask"].bool()
                 loss, n, metrics = compute_loss(logprobs, fields.to(self.device), loss_fn, **kwargs)
                 if self.output_rank:
-                    outputs.append(logprobs.detach())
+                    if return_logprobs:
+                        outputs.append(logprobs.detach())
                     totals.update(metrics)
                     totals.update(tokens=n)
                 # finalize_model_grads sums the denominator across DP and CP.
@@ -128,7 +152,7 @@ class MegatronEngine:
         with torch.set_grad_enabled(not forward_only):
             self.schedule(
                 forward_step_func=forward_step,
-                data_iterator=chain([first], batches),
+                data_iterator=chain([(first, layout)], checked),
                 model=self.state.model,
                 num_microbatches=count,
                 seq_length=seq_length,
@@ -137,17 +161,14 @@ class MegatronEngine:
             )
         if not self.output_rank:
             return None, {}
-        return torch.cat(outputs).float().cpu(), {name: float(value) for name, value in totals.items()}
+        logprobs = torch.cat(outputs).float().cpu() if return_logprobs else None
+        return logprobs, {name: float(value) for name, value in totals.items()}
 
     def step(self, optim_params: dict[str, float] | None = None) -> dict[str, float]:
         from megatron.core.distributed import finalize_model_grads
 
-        params = optim_params or {}
-        if params.keys() - {"lr"}:
-            raise ValueError("Only lr can be overridden per optimizer update")
-        lr = params.get("lr", self.state.config.lr)
-        if not math.isfinite(lr) or lr < 0:
-            raise ValueError("lr must be finite and nonnegative")
+        validate_optim_params(optim_params)
+        lr = (optim_params or {}).get("lr", self.state.config.lr)
         optimizer = self.state.optimizer
         for group in optimizer.param_groups:
             group["lr"] = lr * group.get("lr_mult", 1.0)
