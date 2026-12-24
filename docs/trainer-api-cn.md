@@ -36,9 +36,9 @@ Laminar 提供独立的 Trainer Service。Megatron 后端已实现，veOmni 后�
 | `input_ids` | `[B, S]` | 必填。提示词和回复的 token ID，类型为 `int32` 或 `int64`。 |
 | `response_mask` | `[B, R]` | 必填。选出参与损失计算的 token。每个被选中的 token 都必须是非填充 token，且前面至少有一个非填充 token。 |
 | `attention_mask` | `[B, S]` | 真实 token 标为 1，填充位置标为 0。省略时，所有位置都视为真实 token。 |
-| `position_ids` | `[B, S]` | 真实 token 的位置编号必须逐个递增 1。省略时，Trainer 从 0 开始为真实 token 编号。 |
+| `position_ids` | `[B, S]` | 类型为 `int32` 或 `int64`。每行的真实 token 必须从 0 开始连续编号。省略时 Trainer 自动生成这些位置编号。 |
 
-对于回复窗口内的工具输出，将对应的 `attention_mask` 设为 1、`response_mask` 设为 0。模型将这些 token 作为上下文，计算损失时忽略它们。`forward` 和 `forward_backward` 仍会返回它们的对数概率。
+两个 mask 的值只能是 0 或 1，也可以使用对应的布尔值。对于回复窗口内的工具输出，将对应的 `attention_mask` 设为 1、`response_mask` 设为 0。模型将这些 token 作为上下文，计算损失时忽略它们。`forward` 和 `forward_backward` 仍会返回它们的对数概率。
 
 ### 1.3 损失函数与学习率
 
@@ -52,7 +52,7 @@ Laminar 提供独立的 Trainer Service。Megatron 后端已实现，veOmni 后�
 
 表中额外字段的形状均为 `[B, R]`。如果提供了权重，Trainer 先将每个选中 token 的损失乘以对应权重，再求和。
 
-为保证数值稳定，PPO 在取指数前将每个 token 的对数概率差限制在 `[-20, 20]` 内。GSPO 则先对序列内的对数概率差求均值，再将该均值的上限设为 `10`，最后取指数。
+PPO 在取指数前将每个 token 的对数概率差限制在 `[-20, 20]` 内。GSPO 对每行选中 token 的对数概率差求均值 `mean_delta`，并对该均值停止梯度传播。Trainer 计算 `(logprobs - logprobs.detach() + mean_delta).clamp_max(10).exp()`。同一行的 token 共用一个概率比，但每个 token 的梯度只通过它自身的对数概率回传。
 
 使用 PPO 或 GSPO 时，由 recipe 计算 `advantages`。第一次更新前，调用 `forward` 并指定 `"cross_entropy"`，将返回的存储引用直接赋给 `old_log_probs`。
 
@@ -63,13 +63,13 @@ batch["old_log_probs"] = result.loss_fn_outputs["logprobs"]
 
 在所有使用 `old_log_probs` 的请求完成前，必须保留这些引用指向的文件。调用 `result.loss_fn_outputs.release()` 会删除这些文件。
 
-以下选项作为关键字参数直接传给 `forward`、`forward_backward` 或 `train_step`。所有参数值都必须是有限数。
+以下选项作为关键字参数传给 `forward`、`forward_backward` 或 `train_step`。Trainer 检查所有传入的选项，并忽略当前损失函数用不到的合法选项。数值必须有限。未知参数名、字符串和布尔值都会被拒绝。
 
 | 关键字参数 | 适用范围 | 默认值与作用 |
 | --- | --- | --- |
-| `temperature` | 三种损失函数 | 计算对数概率前，先将 logits 除以这个正数。默认为 `1.0`。 |
-| `clip_ratio` | PPO 和 GSPO | 同时设置概率比的上下裁剪宽度。默认为 `0.2`，对应区间 `[0.8, 1.2]`。 |
-| `clip_ratio_low`、`clip_ratio_high` | PPO 和 GSPO | 分别覆盖下侧和上侧的裁剪宽度。裁剪区间为 `[1 - low, 1 + high]`，两侧宽度都必须非负。 |
+| `temperature` | 三种损失函数 | 计算对数概率前，在 FP32 下将 logits 除以该正数。默认为 `1.0`。 |
+| `clip_ratio` | PPO 和 GSPO | 同时设置概率比的上下裁剪宽度，必须非负。默认为 `0.2`，对应区间 `[0.8, 1.2]`。 |
+| `clip_ratio_low`、`clip_ratio_high` | PPO 和 GSPO | 分别覆盖裁剪区间 `[1 - low, 1 + high]` 两侧的非负宽度。省略某一侧或传入 `None` 时，该侧使用 `clip_ratio`。 |
 | `clip_ratio_c` | PPO | 设置优势值为负的 token 所用的双重裁剪（dual-clip）上限。默认为 `3.0`，必须大于 1。 |
 
 下面的例子对 PPO 使用非对称裁剪区间 `[0.9, 1.2]`，并将本次更新的学习率设为 `5e-7`。
@@ -114,7 +114,7 @@ PPO 和 GSPO 还会对选中的 token 统计以下三个指标。
 flowchart LR
     subgraph Service["Trainer Service"]
         H["HTTP Server<br/>asyncio.Queue"]
-        subgraph Workers["Megatron Workers"]
+        subgraph Workers["Trainer Workers"]
             R["Global Rank 0"] -->|"通过 Gloo 广播指令和元数据"| W["其他 Worker"]
             W -->|"输出引用和指标"| R
         end
@@ -143,6 +143,8 @@ flowchart LR
 2. **每次加载一个 micro-batch。** `QueueDataset` 对本地分片的引用做切片，调用 `to_local()` 读取张量，每次最多读取 `--micro-batch-size` 行。如果最后一个 micro-batch 较小，Megatron 会在同一请求内为它单独调用一次调度函数。
 3. **合并结果。** 对于 `forward` 和 `forward_backward`，每个 DP 分片由一个 Worker 将对数概率写入存储。rank 0 按 DP rank 的顺序拼接引用，恢复输入的行序。对于 `train_step`，所有 Worker 共同执行一次参数更新，只返回指标和是否跳过更新的标志。
 
+开启流水线并行或专家并行后，Worker 会检查所有 micro-batch，包括最后一个较小的 micro-batch。所有阶段在开始调度前通过 Gloo 同步检查结果。对于使用 RoPE 或 YaRN 且只需接收上一阶段激活值的 GPT 中间阶段，Worker 只从文件头读取张量形状，跳过 token 和损失字段的数据加载。
+
 ### 2.3 模型加载与梯度归一化
 
 首次启动时，Megatron-Bridge 的 [`AutoBridge`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/v0.6.2/src/megatron/bridge/models/conversion/auto_bridge.py#L573-L629) 从 `--model-path` 读取 Hugging Face（HF）模型配置和权重。Megatron-Core 负责分布式训练、优化器更新和检查点管理。
@@ -168,19 +170,26 @@ Trainer 先对各 token 的损失求和，再做反向传播。执行优化器�
 
 没有待更新的累积梯度时，可以调用 `save_checkpoint(global_step)`。例如，`trainer.save_checkpoint(4).result().path` 返回 `<checkpoint-dir>/global_step_4`。分布式检查点包含模型权重、各 rank 的随机数生成器状态、recipe 的 `global_step` 和优化器成功更新的次数。第一次成功更新后，检查点还会包含优化器状态。
 
+Worker 先将分片写入目标目录旁的临时目录。所有分片保存完成后，rank 0 通过原子重命名发布检查点。如果对应的 `global_step` 目录已经存在，保存会失败。重复运行示例时，请换一个步数或检查点目录。
+
 恢复时，将返回的目录传给 `--resume-from`。Worker 数量和 `--tp`、`--pp`、`--cp`、`--ep` 设置必须与保存时一致。Worker 从 `--model-path` 读取模型架构，从检查点恢复权重。recipe 负责按同一个 `global_step` 保存和恢复学习率调度器的状态及数据读取进度。
 
 ### 2.6 超时与失败处理
 
-客户端对 `GET /results/{request_id}` 不设 HTTP 读取超时。服务端通过 `--worker-timeout` 限制等待 Worker 返回结果的时间。客户端的 HTTP 超时设置仍适用于提交请求和建立连接。
+客户端为每个请求发起一次 `GET /results/{request_id}`。等待期间，服务端每 15 秒发送一个换行符作为心跳。每次收到心跳后，60 秒的读取超时会重新计时，因此单次训练可以持续十几分钟。提交请求和建立连接仍使用客户端配置的 HTTP 超时。
 
 | 超时设置 | 超时后的行为 |
 | --- | --- |
 | 服务端 `--poll-seconds`（默认 10 秒，`0 < value < 60`） | 如果队列仍为空，rank 0 广播空闲信号并再次轮询。session 状态和梯度保持不变。 |
 | `future.result(timeout=...)` | 调用方收到 `TimeoutError`。请求仍可完成，调用方可以再次等待同一个 Future 获取结果。 |
 | 服务端 `--worker-timeout`（默认 1,800 秒） | 从请求排到队首时开始计时，包括等待 Worker 取走请求的时间。如果在时限内没有收到结果，服务端会中止整个 session。 |
+| Worker `--distributed-timeout`（默认 1,800 秒） | Gloo 和 NCCL 将其作为分布式操作的超时时限。该参数与服务端等待整个请求完成的时限独立设置。 |
 
-Worker 报错也会中止整个 session。失败的请求和排在它后面的所有请求都通过各自的 Future 返回错误，服务端拒绝后续提交。客户端不会自动重试参数更新。如果连接中断，无法判断某次更新是否生效，请重启服务并从最近一次成功保存的检查点恢复。
+rank 0 读取 `/internal/next` 的超时时限为 90 秒。如果无法建立连接，最多退避重试三次。如果响应丢失，服务端可能已经将指令移出队列，因此不会重试。
+
+本地 JSON 编码失败或入队前收到 HTTP 422 时，只有该请求失败。Worker 报错会中止整个 session。失败的请求和排在它后面的所有请求都通过各自的 Future 返回错误，服务端拒绝后续提交。
+
+如果读取结果时连接中断或连续 60 秒没有收到数据，客户端会将该 Future 和后续请求标为失败。客户端不会自动重试参数更新。如果无法判断某次更新是否生效，请重启服务并从最近一次成功保存的检查点恢复。
 
 <a id="run"></a>
 
@@ -189,6 +198,8 @@ Worker 报错也会中止整个 session。失败的请求和排在它后面的�
 ### 3.1 启动服务和客户端
 
 在支持 CUDA 的 Linux 环境中，从仓库根目录执行 `uv sync --locked --extra megatron --extra dev`。如果使用独立的 Trainer 环境，可以加上 `--no-install-package verl`。在仓库根目录打开三个终端，分别执行 `source .venv/bin/activate`。
+
+如需单独安装客户端或 HTTP Server 环境，执行 `uv sync --locked --extra trainer --no-install-package verl`。`megatron` 已包含 `trainer` 依赖。
 
 **终端 1 — HTTP Server。** 启动单个服务端进程。
 
@@ -237,11 +248,20 @@ batch.release()
 
 本例中，`batch["old_log_probs"]` 引用了存放对数概率的文件，因此 `batch.release()` 也会删除这些文件。如果只用 `forward_backward` 累积梯度，拿到结果后就可以调用 `out.loss_fn_outputs.release()` 释放用不到的对数概率。
 
+替换字段时，保留原引用直到所有读取结束，再调用 `storage.release(old_ref)`。服务端明确拒收结果时，rank 0 会清理未送达的输出。如果确认响应丢失，客户端可能已在使用这些文件。建议每次运行使用独立的 `--storage-dir`，所有读取方停止后再清理残留文件。
+
 ### 3.2 Megatron 参数与限制
 
 - **输入。** 后端使用 BF16 和稠密因果注意力。支持左填充和右填充，不支持将多条独立序列打包到同一行，也不支持多模态位置编号。
 - **并行度。** `--tp`、`--pp`、`--cp` 和 `--ep` 分别设置张量并行、流水线并行、上下文并行和专家并行的并行度，默认均为 1。
+- **填充。** 设置 `--pp 1 --ep 1` 时，Megatron 将每个 micro-batch 裁到最长真实序列的长度，再按张量并行和上下文并行的要求向上对齐。其他并行布局保留原填充宽度。需要按长度分组时，由 recipe 在提交前排列样本。
+- **激活重计算。** 默认关闭。可使用 `--recompute-granularity selective` 或 `--recompute-granularity full --recompute-method uniform --recompute-num-layers N`。全量重计算时，`uniform` 将每 `N` 层分为一组，`block` 只对每个流水线阶段的前 `N` 层做重计算。`N` 必须为正数。
+- **优化器。** Megatron 使用 AdamW，默认参数为 `--weight-decay 0.01`、`--adam-beta1 0.9`、`--adam-beta2 0.999` 和 `--adam-eps 1e-8`。恢复优化器状态后仍使用本次启动指定的值。`--clip-grad 1.0` 按全局梯度范数裁剪，设为 `0` 可关闭裁剪。
+- **随机种子。** `--seed` 默认为 `1234`。恢复检查点时使用各 rank 保存的随机数生成器状态。
+- **MoE。** Trainer 关闭路由器的辅助损失和 z-loss，冻结已有的专家偏置，避免填充 token 改变偏置。暂不支持路由重放和虚拟流水线并行。
 - **多机运行。** 服务端默认监听 `127.0.0.1`。在可信网络中，将 `--host` 设为 Worker 和客户端都能访问的服务端监听地址。将该服务的 URL 传给 Worker 的 `--url` 和 `TrainerClient` 构造函数。在服务端、客户端和所有 Worker 上设置相同的 `LAMINAR_TRAINER_TOKEN`。客户端和所有 Worker 挂载同一个存储目录，所有 Worker 共享检查点目录。
+
+客户端和 Worker 的接口共用一个令牌。持有令牌的调用方可以访问两组接口。未设置令牌且监听非回环地址时，服务端会记录警告。
 
 ### 3.3 测试
 
@@ -250,7 +270,7 @@ python -m pytest -q tests/test_trainer*_on_cpu.py
 torchrun --standalone --nproc-per-node=1 -m pytest -q tests/test_trainer_megatron_on_gpu.py
 ```
 
-CPU 测试通过真实的 HTTP Server、两个 Gloo 进程和一个小型 PyTorch 模型验证请求顺序、梯度累积和错误处理。GPU 测试创建一个小型 Llama 模型，比较 HF 和 Megatron 的对数概率，检查梯度累积和检查点恢复。设置 `--nproc-per-node=2` 可比较两个 DP rank 在更新后对同一样本的输出。这些测试不测量峰值内存占用或吞吐量。
+CPU 测试通过真实的 HTTP Server、两个 Gloo 进程和一个小型 PyTorch 模型验证请求顺序、梯度累积和失败处理。单卡测试用小型 Llama 模型比较 HF 和 Megatron 的对数概率，并检查检查点恢复。设置 `--nproc-per-node=2` 可分别测试 DP、TP、PP、CP 和 MoE EP。EP 用例使用 Qwen3 MoE。这些测试不测量峰值内存占用或吞吐量。
 
 ## 4. 接入新的训练后端
 
@@ -264,14 +284,16 @@ CPU 测试通过真实的 HTTP Server、两个 Gloo 进程和一个小型 PyTorc
 | 成员 | 实现要求 |
 | --- | --- |
 | `dp_rank`、`dp_size` | 分别表示 Worker 所属 DP 分片的编号和分片总数。 |
-| `run(batches, count, loss_fn, *, forward_only, **kwargs)` | 从迭代器中恰好读取 `count` 个 micro-batch。`forward_only=True` 时保留已有梯度，否则累加梯度。 |
+| `run(batches, count, loss_fn, *, forward_only, return_logprobs=True, **kwargs)` | 恰好读取 `count` 个 micro-batch。`forward_only=True` 时保留已有梯度，否则累加梯度。仅在 `return_logprobs=True` 时保留每个 token 的对数概率。 |
 | `zero_grad()` | 清空累积梯度，将选中的 token 计数清零。 |
 | `step(optim_params)` | 对梯度做归一化，尝试执行一次优化器更新，清空累积梯度和 token 计数，返回包含 `skipped_iter` 的指标。 |
 | `save_checkpoint(global_step)` | 保存 Trainer 状态并返回检查点路径。 |
 
-每次调用 `run` 时，每个 DP 分片必须恰好有一个 rank 返回 `(logprobs, sums)`，其余 rank 返回 `(None, {})`。`train_step` 也遵循此约定，因为 Worker 根据是否返回 `logprobs` 来识别每个分片的指标。
+每次调用 `run` 时，每个 DP 分片必须恰好有一个 rank 返回非空的指标总和。该 rank 在 `forward` 和 `forward_backward` 时返回 `(logprobs, sums)`。执行 `train_step` 时，Worker 传入 `return_logprobs=False`，该 rank 返回 `(None, sums)`。其他 rank 均返回 `(None, {})`。
 
 - `logprobs` 的形状为 `[rows_consumed, R]`，行序与输入一致，各列与回复窗口对齐。
 - `sums` 包含选中的 token 数（`tokens`）、损失总和（`loss`）及其他指标的总和。Worker 汇总所有 micro-batch 和 DP 分片的结果，再将 `tokens` 以外的每项指标除以 `max(tokens, 1)`。
+
+使用流水线并行或专家并行的后端应提供 `pipeline_parallel_size` 或 `expert_parallel_size`，使 Worker 在调度前共同检查输入。如果某个阶段只需要 `input_ids` 的形状，可设置 `shape_only=True`。该阶段收到的 meta 张量不含 token 数据。
 
 实现时可参考 Megatron 的[训练引擎](../src/laminar/trainer/backends/megatron/engine.py)和[初始化及检查点代码](../src/laminar/trainer/backends/megatron/setup.py)。创建 veOmni 后端包后，执行 `python -m laminar.trainer.worker --backend veomni --help` 即可查看其参数。
